@@ -1,6 +1,6 @@
 # 模型用量与预算
 
-核对日期：2026-11-15。本地统计与页面不调用收费模型、搜索或监控平台；没有新增依赖。模型、地图与搜索功能自身的供应商费用照常计量。
+2026-11-28 按 `e0f8f01` 核对。用量统计复用规划的模型、地图和搜索请求，页面读取已保存的用量快照。
 
 ## 统计来源与范围
 
@@ -18,19 +18,20 @@
 
 供应商未返回的字段为null，显示未返回；部分缺失时总量仅展示已记录部分，无任何已记录值时显示未记录，不能用0代替。真正的0照常展示。本地预检未调用模型时可明确显示0。旧候选只展示已有usage总量，预算/明细未记录就如实说明，不用当前配置回填旧结果。
 
-接入设置页展示当前预算，历史候选始终使用自己保存的预算；费用回算另有明确标签，不用于回填历史预算。当前页面只展示；调整本地`.env`后重启服务生效：
+接入设置页展示当前预算，历史候选使用各自保存的快照。调整下表中的本地 `.env` 配置后重启服务生效。
 
 | 环境变量 | 默认 | 作用 |
 | --- | --- | --- |
-| TRIPWEAVE_MAX_REQUESTS | 6 | 排程、研究、校验共享模型请求次数，含工具往返/修订/协商 |
-| TRIPWEAVE_RUN_TIMEOUT | 90 | 整轮规划秒数 |
-| TRIPWEAVE_PLANNER_MAX_TOKENS | 6000 | 排程每次请求输出上限 |
-| TRIPWEAVE_RESEARCH_MAX_TOKENS | 4000 | 研究每次请求输出上限 |
-| TRIPWEAVE_REVIEWER_MAX_TOKENS | 6000 | 校验初审或复核每次请求输出上限 |
+| `TRIPWEAVE_RUN_TIMEOUT` | 600 秒 | 整轮规划时限 |
+| `TRIPWEAVE_MAX_REQUESTS` | 未设置 | 三个角色共享的 SDK 模型请求次数上限 |
+| `TRIPWEAVE_PLANNER_MAX_TOKENS` | 未设置 | 排程单次请求的输出上限 |
+| `TRIPWEAVE_RESEARCH_MAX_TOKENS` | 未设置 | 研究单次请求的输出上限 |
+| `TRIPWEAVE_REVIEWER_MAX_TOKENS` | 未设置 | 校验初审或复核单次请求的输出上限 |
+| `TRIPWEAVE_MAX_CANDIDATES` | 未设置 | 进入程序检查的候选次数上限 |
 
-默认请求数与时限不变，思考为排程max、研究high、校验max，分别由`TRIPWEAVE_PLANNER_EFFORT/TRIPWEAVE_RESEARCH_EFFORT/TRIPWEAVE_REVIEWER_EFFORT`控制。输出参数入口范围1–393216依据当日DeepSeek官方Chat Completions规范；兼容接口或不同账号的实际能力仍须核对。尚未设置整轮输入tokens硬上限，没有人民币预算拦截。
+三个角色默认 `high`，分别由 `TRIPWEAVE_PLANNER_EFFORT`、`TRIPWEAVE_RESEARCH_EFFORT` 和 `TRIPWEAVE_REVIEWER_EFFORT` 控制。输出可配置范围为 1 至 393216，实际响应仍受供应商限制。整轮输入 token 硬上限和人民币预算拦截尚未实现。 [配置源码](../tripweave/settings.py)
 
-校验初审、排程回应和校验复核都算普通模型请求；三个角色共享8轮/180秒，不会各自获得一份额度。无工具和格式重试时初审直接通过至少2次请求，有协商通常至少4次。预算不足就保存未完成结果，不得当成双方分歧。`role=reviewer`的调用与费用进入本轮明细，完整协商见[REVIEW_NEGOTIATION](REVIEW_NEGOTIATION.md)。
+校验初审、排程回应和校验复核分别计入模型请求，三个角色共享时限及所选请求预算。地图或搜索本身计入各自次数，拿到工具结果后再调用模型时会增加模型请求。无额外工具往返或格式重试时，首稿和初审至少两次模型请求，完整协商通常至少四次。超出时限或预算时保存未完成结果。 [校验协商](REVIEW_NEGOTIATION.md)
 
 ## 用量与费用
 
@@ -44,7 +45,11 @@
 
 依据：[DeepSeek Chat Completions用量字段](https://api-docs.deepseek.com/zh-cn/api/create-chat-completion/)、[缓存字段与命中规则](https://api-docs.deepseek.com/zh-cn/guides/kv_cache/)、[模型与工具价格规则](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)。API usage是供应商计量来源，账户最终扣费仍需对照供应商账单；本轮未读取账户余额或费用明细。
 
-## 验证边界
+## 已记录的验证
+
+已发布版本的离线回归覆盖逐次模型用量、费用快照、错误和缺失字段。酒店补查与精简校验的真实续跑记录了 6 次模型响应、21 次高德请求和 0 次网页搜索，模型费用估算约 ¥0.3031，账单和地图费用另计。 [项目进度](PROJECT_PLAN.md#当前验证结果) · [实测明细](evaluations/V02_QA.md#2026-11-23-酒店补查与精简校验的单轮真实续跑)
+
+## 2026-11-15 早期验证记录
 
 用量与费用基线为306项Python通过、4项PostgreSQL跳过、34项Node通过。其中HTTP模拟检查原始计数、SDK合计、角色隔离、参数、错误/缺失usage、SQLite重启；费用用例覆盖精度、峰闲/时区/假日、缺失和矛盾缓存、未知价格、搜索计费及旧记录只读回算。本次校验协商继续使用离线HTTP模拟核对第三角色计入共享预算、统计与费用；最终结果见[QA记录](evaluations/V02_QA.md)。未新增真实供应商调用，不能据此声称三角色实际费用更低。
 
