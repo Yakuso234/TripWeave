@@ -64,7 +64,9 @@ class PlanningNeed(Contract):
     place_id: PlaceId
     day: int = Field(ge=1, le=7)
     fields: list[ResearchField] = Field(min_length=1, max_length=3)
-    question: str = Field(min_length=1, max_length=300)
+    question: str = Field(
+        min_length=1, max_length=300, description="用于网页检索的具体场馆问题，省略个人信息"
+    )
 
     @field_validator("fields", mode="before")
     @classmethod
@@ -155,8 +157,16 @@ class ResearchFact(Contract):
         return self
 
 
+class ResearchFollowup(Contract):
+    place_id: PlaceId
+    day: int = Field(ge=1, le=7)
+    query: str | None = Field(default=None, min_length=1, max_length=128)
+    source_id: int | None = Field(default=None, ge=1, strict=True)
+
+
 class ResearchReport(Contract):
     facts: list[ResearchFact] = Field(default_factory=list, max_length=15)
+    followups: list[ResearchFollowup] = Field(default_factory=list, max_length=5)
 
 
 def _normalized_query(value: str) -> str:

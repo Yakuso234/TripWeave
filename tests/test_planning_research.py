@@ -177,6 +177,7 @@ async def test_found_facts_bind_citations_and_parallel_repeated_search_reuses_on
     assert result["facts"][1]["last_admission"] == "16:00"
     assert "2026-11-21" in search_calls[0]["query"]
     assert "测试馆人民广场馆" in search_calls[0]["query"]
+    assert search_calls[0]["ori_question"] == "当天何时开放？"
     assert "PRIVATE-NOTES" not in json.dumps(search_calls)
     assert json.loads(model_calls[0]["messages"][-1]["content"])["tasks"][0]["fields"] == [
         "opening_hours",
@@ -189,6 +190,8 @@ async def test_found_facts_bind_citations_and_parallel_repeated_search_reuses_on
             "place_id": "p0",
             "day": 1,
             "fields": ["opening_hours", "last_admission"],
+            "question_attached": True,
+            "query_origin": "template",
         }
     ]
 
@@ -498,6 +501,8 @@ async def test_cancelled_search_leaves_an_attempt_without_private_query_or_crede
             "place_id": "p0",
             "day": 1,
             "fields": ["opening_hours"],
+            "question_attached": True,
+            "query_origin": "template",
         }
     ]
 

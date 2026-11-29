@@ -376,10 +376,11 @@ function costPanel(plan) {
   return `<div class="usage-cost"><h3>API 费用估算 · 人民币</h3>${legacy ? '<p class="small">旧记录按当前官方 DeepSeek 价格回算，假设使用官方接口；缓存拆分、逐次时段及搜索是否计费未记录，以下是条件区间，并非历史扣费。</p>' : ''}
     <div class="cost-row"><span>模型调用</span><strong>${amount(cost.models)}</strong></div>
     <div class="cost-row"><span>定向网页搜索</span><strong>${amount(cost.search)}</strong></div>
-    <div class="cost-row"><span>模型＋搜索小计</span><strong>${amount(cost.subtotal)}</strong></div>
+    ${cost.fetch ? `<div class="cost-row"><span>网页正文读取</span><strong>${amount(cost.fetch)}</strong></div>` : ''}
+    <div class="cost-row"><span>${cost.fetch ? '模型＋搜索＋正文小计' : '模型＋搜索小计'}</span><strong>${amount(cost.subtotal)}</strong></div>
     ${cost.subtotal?.status === 'unavailable' ? `<p class="notice">${esc((cost.model_calls || []).filter(part=>part.status === 'unavailable').map(part=>part.reason).filter(Boolean).join('；') || '部分用量或价格未知，无法给出完整小计。')}</p>` : ''}
     <p class="muted small">不含地图服务、之前选景及账户其他调用。按记录的价格估算，实际扣费以供应商账单为准。</p>
-    <details><summary>计算口径与价格版本</summary><p class="small">模型费用＝（缓存命中 tokens × 命中价＋未命中 tokens × 未命中价＋输出 tokens × 输出价）÷ 1,000,000；各单价单位为元/百万 tokens。思考已包含在输出中，不再加一次。搜索仅成功且非空计费。</p><p class="muted small">${esc(cost.tariff?.version || '未记录')} · 核对 ${esc(cost.tariff?.verified_date || '未记录')} · 按北京时间判断时段，节假日历不足时给区间。</p><ul class="small">${Object.entries(cost.tariff?.models || {}).map(([model,tiers])=>`<li>${esc(model)}：空闲 ${esc((tiers.off_peak||[]).join(' / '))}；高峰 ${esc((tiers.peak||[]).join(' / '))}（依次为命中、未命中、输出价）</li>`).join('')}</ul><a class="small" href="https://api-docs.deepseek.com/zh-cn/quick_start/pricing/" target="_blank" rel="noopener noreferrer">查看官方价格 ↗</a></details></div>`;
+    <details><summary>计算口径与价格版本</summary><p class="small">模型费用＝（缓存命中 tokens × 命中价＋未命中 tokens × 未命中价＋输出 tokens × 输出价）÷ 1,000,000；各单价单位为元/百万 tokens。思考已包含在输出中，不再加一次。搜索仅成功且非空计费。${cost.fetch ? '正文读取成功且返回正文时计费。' : ''}</p><p class="muted small">${esc(cost.tariff?.version || '未记录')} · 核对 ${esc(cost.tariff?.verified_date || '未记录')} · 按北京时间判断时段，节假日历不足时给区间。</p><ul class="small">${Object.entries(cost.tariff?.models || {}).map(([model,tiers])=>`<li>${esc(model)}：空闲 ${esc((tiers.off_peak||[]).join(' / '))}；高峰 ${esc((tiers.peak||[]).join(' / '))}（依次为命中、未命中、输出价）</li>`).join('')}</ul><a class="small" href="https://api-docs.deepseek.com/zh-cn/quick_start/pricing/" target="_blank" rel="noopener noreferrer">查看官方价格 ↗</a></details></div>`;
 }
 function usagePanel(plan) {
   const observation = plan.usage_observation;
@@ -412,7 +413,7 @@ function usagePanel(plan) {
     ${calls.some(call=>call.finish_reason === 'length') ? '<p class="notice">有请求返回 length，输出可能被截断；可能触及输出或上下文长度限制，请结合本轮结果检查。</p>' : ''}
     ${observation ? `<p class="small muted">模型 HTTP 尝试 ${number(observation.model_http_attempts)} 次；SDK 请求数和 HTTP 尝试数在接口错误时可能不同。</p>` : ''}
     ${calls.length ? `<details><summary>查看每次调用明细（${calls.length}次）</summary><div class="usage-table-wrap"><table class="usage-table"><caption>供应商逐次返回的用量；思考属于输出、缓存命中属于输入，不重复相加。</caption><thead><tr>${['序号 / 角色','输入','输出','思考（输出内）','缓存命中（输入内）','缓存未命中（输入内）','耗时','结束情况','输出上限'].map(label=>`<th scope="col">${label}</th>`).join('')}</tr></thead><tbody>${calls.map(call=>`<tr><th scope="row">${number(call.number)} · ${{planner:'排程',research:'研究',reviewer:'校验'}[call.role] || '未记录'}</th><td>${valid(call.input_tokens)?number(call.input_tokens):'未返回'}</td><td>${valid(call.output_tokens)?number(call.output_tokens):'未返回'}</td><td>${valid(call.reasoning_tokens)?number(call.reasoning_tokens):'未返回'}</td><td>${valid(call.cache_read_tokens)?number(call.cache_read_tokens):'未返回'}</td><td>${valid(call.cache_miss_tokens)?number(call.cache_miss_tokens):'未返回'}</td><td>${valid(call.elapsed_ms)?number(call.elapsed_ms/1000)+'秒':'未记录'}</td><td>${esc(call.status === 'http_error' ? 'HTTP '+number(call.http_status) : call.status === 'no_complete_response' ? '未收到完整响应' : reason[call.finish_reason] || '未返回结束原因')}</td><td>${call.max_output_tokens === null ? '供应商默认' : number(call.max_output_tokens)}</td></tr>`).join('')}</tbody></table></div></details>` : ''}
-    <p class="muted small">地图请求 ${number(plan.map_calls)} 次 · 定向网页搜索 ${number(plan.research_search_calls)} 次（本轮计数；工具服务费用另计）。</p>
+    <p class="muted small">地图请求 ${number(plan.map_calls)} 次 · 定向网页搜索 ${number(plan.research_search_calls)} 次${valid(plan.research_fetch_calls) ? ` · 网页正文读取 ${number(plan.research_fetch_calls)} 次` : ''}（本轮计数）。</p>
     <p class="muted small">总量来自模型 API usage，由 SDK 累加，不按字数估算。历史上下文和工具结果每次发送都会计入输入。用量不等于最终账单，失败响应可能未返回统计。</p>
   </section>`;
 }

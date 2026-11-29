@@ -103,6 +103,25 @@ def test_search_empty_failure_and_unknown_billing_are_separate():
     assert estimate_cost([row()], [], official=False)["models"]["status"] == "unavailable"
 
 
+def test_fetch_has_its_own_billing_range_and_contributes_to_subtotal():
+    cost = estimate_cost([], [True], fetch_billable=[False, None, True])
+    assert cost["search"]["min_cny"] == cost["search"]["max_cny"] == "0.00500000"
+    assert cost["fetch"] == {
+        "status": "range",
+        "min_cny": "0.00500000",
+        "max_cny": "0.01000000",
+        "confirmed_billable": 1,
+        "unknown_billable": 1,
+    }
+    assert cost["subtotal"] == {
+        "status": "range",
+        "min_cny": "0.01000000",
+        "max_cny": "0.01500000",
+    }
+    assert cost["tariff"]["fetch_per_successful_content_request"] == "0.005"
+    assert "fetch" not in estimate_cost([], [])
+
+
 def test_price_and_calculated_result_are_snapshots_not_mutable_global_references():
     cost = estimate_cost([row()], [])
     before = deepcopy(cost)

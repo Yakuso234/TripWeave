@@ -77,7 +77,7 @@ uv --cache-dir .runtime/uv-cache sync --locked
 - `real_planner.py`：LangGraph 规划图、草稿修订和约束校验。旧规则排程用于内部回归。
 - `draft_contracts.py` / `query_executor.py`：草稿与查询合同、程序执行和本轮缓存，规划模型不直接循环调用普通地图工具。
 - `planning_contracts.py`：多日期时间窗、精确预约、资料请求/研究合同与确定性预检，网页资料只作为带来源报告。
-- `planning_research.py`：程序预取定向搜索资料，独立研究Agent核对来源/引文/日期和明确钟点后交回排程。
+- `planning_research.py`：程序带上具体问题预取定向搜索。研究 Agent 核对引文、日期和钟点，缺证据时可建议改词补搜或读取候选网页正文。 [资料恢复](docs/RESEARCH_RECOVERY.md)
 - `planning_review.py`：独立校验Agent、具体位置意见、逐项采纳或拒绝合同与一轮协商；不能豁免程序硬检查。
 - `storage.py`：SQLAlchemy Core，SQLite 默认 / PostgreSQL 可选，事务内记录需求、候选和接受事件。
 - `app.py`：API 编排、同源限制、业务错误响应；外部调用期间不持有数据库事务。
@@ -87,7 +87,7 @@ uv --cache-dir .runtime/uv-cache sync --locked
 
 校招版目标与开源参考见 [Agent 架构与技术栈](docs/AGENT_ARCHITECTURE.md)。历史选型依据见 [Agent 运行时](docs/adr/ADR-001-prototype-stack.md)、[真实接口与数据库](docs/adr/ADR-002-real-planning-storage.md)。[后续部署要求](docs/DEPLOYMENT.md)。
 
-直接生成和协作选景都优先用用户兴趣检索地图候选。排程、定向研究与校验共享一次规划的预算。每次进入研究最多 8 次网页搜索和一次恢复，有限余量优先用于必去及预约地点。同一地点、日期和字段全程最多实际搜索两次。校验协商最多一轮，初始选景独立计量。预算耗尽时保留已有草稿。 [核心链路](docs/CORE_FLOW.md) · [本地回归](docs/PROJECT_PLAN.md#当前验证结果)
+直接生成和协作选景都优先用用户兴趣检索地图候选。排程、定向研究与校验共享一次规划的预算。每次进入研究最多 8 次网页搜索、2 次正文读取和一次恢复，有限余量优先用于必去及预约地点。同一地点、日期和字段全程最多实际搜索两次。校验协商最多一轮，初始选景独立计量。预算耗尽时保留已有草稿。 [核心链路](docs/CORE_FLOW.md) · [本地回归](docs/PROJECT_PLAN.md#当前验证结果)
 
 普通餐厅推荐和重复交付的路线由当前草稿继续走全程硬校验，通过再进入独立校验。缺少必要路线、实际衔接不足、具备早晚对照且至少一段更短的酒店备选，以及影响安排的餐饮或关键事实会交回排程。能定位到日期时，模型只返回受影响日期的替换站点，程序合并后重新检查全程。修订、审查和页面共用路线表，区分地图估算、同一地点、待查询与缓冲上限。详见 [草稿优先流程](docs/DRAFT_FIRST_FLOW.md)。
 

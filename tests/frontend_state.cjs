@@ -730,12 +730,21 @@ test('fee panel separates conditional legacy ranges, saved estimates and unknown
   assert.match(html,/并非历史扣费/);
   assert.match(html,/¥0.001008 – ¥0.006008/);
   assert.match(html,/不含地图服务/);
+  assert.doesNotMatch(html,/网页正文读取/);
   h.S.candidate.api_cost_estimate={...h.S.candidate.api_cost_preview,basis:'recorded_run',
     subtotal:{status:'unavailable'}};
   html=h.itinerary();
   assert.doesNotMatch(html,/并非历史扣费/);
   assert.match(html,/模型＋搜索小计<\/span><strong>暂不可算/);
   assert.match(html,/思考已包含在输出中，不再加一次/);
+  h.S.candidate.research_search_calls=1;
+  h.S.candidate.research_fetch_calls=2;
+  h.S.candidate.api_cost_estimate.fetch={status:'estimated',min_cny:'0.00500000'};
+  h.S.candidate.api_cost_estimate.subtotal={status:'estimated',min_cny:'0.01000000'};
+  html=h.itinerary();
+  assert.match(html,/网页正文读取<\/span><strong>约 ¥0.005/);
+  assert.match(html,/模型＋搜索＋正文小计<\/span><strong>约 ¥0.01/);
+  assert.match(html,/定向网页搜索 1 次 · 网页正文读取 2 次/);
 });
 
 function reviewFixture(h, status='disputed') {

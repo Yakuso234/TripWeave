@@ -24,6 +24,11 @@ TARIFF = {
         "deepseek-v4-pro": {"off_peak": ["0.15", "4.5", "13.5"], "peak": ["0.30", "9", "27"]},
     },
 }
+FETCH_TARIFF = {
+    "version": "deepseek-cny-20261115-fetch-20261129",
+    "fetch_verified_date": "2026-11-29",
+    "fetch_per_successful_content_request": "0.005",
+}
 HOLIDAYS_2026 = (
     ("01-01", "01-03"),
     ("02-15", "02-23"),
@@ -118,7 +123,22 @@ def aggregate(parts):
     }
 
 
-def estimate_cost(calls, search_billable, *, official=True, basis="recorded_run"):
+def web_request_cost(billable, unit):
+    lower = sum(value is True for value in billable)
+    upper = lower + sum(value is None for value in billable)
+    unit = Decimal(unit)
+    return {
+        "status": "estimated" if lower == upper else "range",
+        "min_cny": money(lower * unit),
+        "max_cny": money(upper * unit),
+        "confirmed_billable": lower,
+        "unknown_billable": upper - lower,
+    }
+
+
+def estimate_cost(
+    calls, search_billable, *, fetch_billable=(), official=True, basis="recorded_run"
+):
     tariff = deepcopy(TARIFF)
     model_parts = (
         [model_cost(row, tariff) for row in calls]
@@ -126,24 +146,24 @@ def estimate_cost(calls, search_billable, *, official=True, basis="recorded_run"
         else [{"status": "unavailable", "reason": "未确认使用官方DeepSeek价格的接口"}]
     )
     models = aggregate(model_parts)
-    lower = sum(value is True for value in search_billable)
-    upper = lower + sum(value is None for value in search_billable)
-    unit = Decimal(tariff["search_per_successful_nonempty_request"])
-    search = {
-        "status": "estimated" if lower == upper else "range",
-        "min_cny": money(lower * unit),
-        "max_cny": money(upper * unit),
-        "confirmed_billable": lower,
-        "unknown_billable": upper - lower,
+    web_tools = {
+        "search": web_request_cost(
+            search_billable, tariff["search_per_successful_nonempty_request"]
+        )
     }
+    if fetch_billable:
+        tariff.update(FETCH_TARIFF)
+        web_tools["fetch"] = web_request_cost(
+            fetch_billable, tariff["fetch_per_successful_content_request"]
+        )
     return {
         "basis": basis,
         "currency": "CNY",
         "tariff": tariff,
         "models": models,
         "model_calls": model_parts,
-        "search": search,
-        "subtotal": aggregate([models, search]),
+        **web_tools,
+        "subtotal": aggregate([models, *web_tools.values()]),
         "excluded": ["地图服务费用", "本轮之前的选景推荐", "未观察到的账户其他调用"],
         "note": "按所示价格版本估算，未核对账单；价格变化、账户优惠及供应商计费边界可能影响实扣。",
     }

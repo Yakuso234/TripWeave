@@ -203,6 +203,114 @@ async def test_empty_search_uses_changed_query_once_and_recovers_from_new_source
     assert "参观须知" in searches[1]["query"]
 
 
+@pytest.mark.parametrize(
+    "place_id, source_id, fetch_status, rejected_fact",
+    [
+        ("p0", 1, 200, False),
+        ("p0", 1, 404, False),
+        ("p0", 2, None, True),
+        ("p1", 1, None, False),
+    ],
+)
+async def test_prefetched_research_uses_only_in_scope_followups(
+    place_id, source_id, fetch_status, rejected_fact
+):
+    source_url = "https://museum.example/visit"
+    missing_excerpt = (
+        "2026-11-20开放时间09:00至17:00。"
+        if rejected_fact
+        else "本页列出参观说明，摘要没有完整营业时间。"
+    )
+    question = "请确认这家景点在当天的开放窗口。"
+    authored_query = "游客参观指南 秋季开放时间"
+    searches, fetches = [], []
+
+    def provider(request):
+        if request.url.host != "api.deepseek.com":
+            return map_response(request)
+        body = json.loads(request.content)
+        if request.url.path.endswith("/tools/search"):
+            searches.append(body)
+            return sources(missing_excerpt) if len(searches) == 1 else sources()
+        if request.url.path.endswith("/tools/fetch"):
+            fetches.append(body)
+            assert fetch_status is not None
+            return httpx2.Response(fetch_status, json={"title": "参观说明", "content": QUOTE})
+        context = json.loads(body["messages"][-1]["content"])
+        if "research_report" in tool_names(body):
+            if "tasks" in context:
+                proposal = (
+                    fact(quote=missing_excerpt)
+                    if rejected_fact
+                    else {
+                        "place_id": "p0",
+                        "day": 1,
+                        "field": "opening_hours",
+                        "status": "unknown",
+                        "unknown_reason": "excerpt_insufficient",
+                        "unknown_detail": "摘要未给完整开放窗口。",
+                    }
+                )
+                return completion(
+                    [
+                        (
+                            "research_report",
+                            {
+                                "facts": [proposal],
+                                "followups": [
+                                    {
+                                        "place_id": place_id,
+                                        "day": 1,
+                                        "query": authored_query,
+                                        "source_id": source_id,
+                                    }
+                                ],
+                            },
+                        )
+                    ]
+                )
+            evidence = context["recovery_tasks"][0]["sources"][0]
+            assert evidence["url"] == source_url and QUOTE in evidence["excerpt"]
+            return final(body, [fact(source_ids=[evidence["id"]])])
+        if "review_report" in tool_names(body):
+            return planner_completion(
+                "review_report", {"summary": "合成通过", "suggestions": []}, 1
+            )
+        needs = [need(question=question)] if context["task"] == "first_draft" else []
+        return planner_completion("draft_proposal", packet(itinerary(), needs=needs), 1)
+
+    result = await run_plan(
+        requirements(must_visit=["接口景点0"]),
+        "deepseek",
+        configured(),
+        transport=httpx2.MockTransport(provider),
+    )
+    assert result["outcome"] == "ready", result
+    assert searches[0]["ori_question"] == question
+    assert fetches == ([{"url": source_url}] if fetch_status is not None else [])
+    assert len(searches) == result["research_search_calls"] == (1 if fetch_status == 200 else 2)
+    assert result["research_fetch_calls"] == len(fetches)
+    charge = result["api_cost_estimate"].get("fetch")
+    if fetches:
+        assert charge["confirmed_billable"] == (1 if fetch_status == 200 else 0)
+    else:
+        assert charge is None
+    if fetch_status != 200:
+        query = searches[1]["query"]
+        assert searches[1]["ori_question"] == question
+        assert "上海" in query and "接口景点0" in query
+        if place_id == "p0":
+            assert authored_query in query and not query.startswith("2026-11-21")
+        else:
+            assert "参观须知" in query and authored_query not in query
+    assert result["research_facts"][0]["quote"] == QUOTE
+    if rejected_fact:
+        assert any(
+            d["code"] == "explicit_date_mismatch" and d["resolved"]
+            for d in result["research_diagnostics"]
+        )
+
+
 async def test_bad_extraction_with_insufficient_budget_is_incomplete_and_keeps_good_field():
     calls = []
 

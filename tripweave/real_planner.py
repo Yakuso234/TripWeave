@@ -2177,9 +2177,21 @@ async def run_plan(
             event.get("billable") for event in trace if event["event"] == "research_search"
         ]
         search_attempts = sum(event["event"] == "research_search_attempt" for event in trace)
+        fetch_results = [event for event in trace if event["event"] == "research_fetch"]
+        fetch_audits = [
+            event.get("billable")
+            for event in fetch_results
+            if event.get("code") != "fetch_url_invalid"
+        ]
+        # A locally rejected URL never reached the provider. An interrupted
+        # request may still have been processed and has an unknown fee.
+        fetch_attempts = sum(event["event"] == "research_fetch_attempt" for event in trace) - sum(
+            event.get("code") == "fetch_url_invalid" for event in fetch_results
+        )
         api_cost = estimate_cost(
             observation["model_calls"],
             search_audits + [None] * max(0, search_attempts - len(search_audits)),
+            fetch_billable=fetch_audits + [None] * max(0, fetch_attempts - len(fetch_audits)),
             official=settings.base_url.rstrip("/")
             in ("https://api.deepseek.com", "https://api.deepseek.com/v1"),
         )
@@ -2221,8 +2233,9 @@ async def run_plan(
             "research_rounds": progress.get("research_rounds", 0),
             "research_search_calls": max(
                 progress.get("research_search_calls", 0),
-                sum(event["event"] == "research_search_attempt" for event in trace),
+                search_attempts,
             ),
+            "research_fetch_calls": fetch_attempts,
             "hotel": hotel,
             "hotel_options": data["hotels"],
             "places": list(maps.places.values()),
