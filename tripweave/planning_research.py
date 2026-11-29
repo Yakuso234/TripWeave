@@ -30,7 +30,8 @@ FIELD_LABELS = {
     "reservation_channel": "官方预约入口 预约方式",
     "reservation_requirement": "参观是否必须预约 免预约规则",
 }
-MAX_SEARCHES = 5
+MAX_RESEARCH_TASKS = 5
+MAX_SEARCHES = 8
 MAX_SEARCHES_PER_FIELD = 2
 
 
@@ -174,7 +175,9 @@ async def research_missing_information(
             error="共享模型轮次预算已用完，未启动额外搜索。",
             failure_code="request_budget_exhausted",
         )
-    if len(tasks) > MAX_SEARCHES or any(pid not in places or day > req.days for pid, day in tasks):
+    if len(tasks) > MAX_RESEARCH_TASKS or any(
+        pid not in places or day > req.days for pid, day in tasks
+    ):
         return result(
             "needs_information",
             message="补查只能针对本次已知地点及旅行日期，最多5个地点日期组合。",
@@ -450,6 +453,29 @@ async def research_missing_information(
                 and not research_limit((d["place_id"], d["day"], d["field"]), search_attempts)
             )
         } & missing
+        requested_refresh = defaultdict(list)
+        for item in diagnostics:
+            key = (item["place_id"], item["day"], item["field"])
+            if key in repair_keys and item["code"] in search_codes:
+                requested_refresh[key[:2]].append(key[2])
+        ordered_refresh = [key for key in tasks if key in requested_refresh]
+        remaining = MAX_SEARCHES - search_calls
+        refresh = {key: requested_refresh[key] for key in ordered_refresh[:remaining]}
+        deferred = {
+            (*key, field) for key in ordered_refresh[remaining:] for field in requested_refresh[key]
+        }
+        if deferred:
+            repair_keys.difference_update(deferred)
+            diagnostics.extend(
+                diagnostic(
+                    f,
+                    "run",
+                    "search_budget_exhausted",
+                    "剩余搜索额度已分配给其他地点，当前资料待确认。",
+                )
+                for f in seed_facts
+                if (f["place_id"], f["day"], f["field"]) in deferred
+            )
         if repair_keys:
             # Reserve the minimum one planner call + one initial review call.
             # Tool/schema retries can still consume that remainder; it is not a success guarantee.
@@ -459,18 +485,6 @@ async def research_missing_information(
                     error="剩余共享请求预算不足以恢复资料并继续排程和校验。",
                     search_calls=search_calls,
                     failure_code="recovery_budget_insufficient",
-                )
-            refresh = defaultdict(list)
-            for d in diagnostics:
-                key = (d["place_id"], d["day"], d["field"])
-                if key in repair_keys and d["code"] in search_codes:
-                    refresh[key[:2]].append(key[2])
-            if search_calls + len(refresh) > MAX_SEARCHES:
-                return result(
-                    "incomplete",
-                    error="本轮搜索预算不足以执行针对性补查，已保留部分事实。",
-                    search_calls=search_calls,
-                    failure_code="search_budget_exhausted",
                 )
             prior = {key: searches.get(key) for key in refresh}
             for (pid, day), fields in refresh.items():

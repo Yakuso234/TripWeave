@@ -225,7 +225,8 @@ async def test_bad_extraction_with_insufficient_budget_is_incomplete_and_keeps_g
     assert any(d["code"] == "recovery_budget_insufficient" for d in result["diagnostics"])
 
 
-async def test_recovery_respects_total_search_cap_and_does_not_reset_it():
+async def test_recovery_respects_total_search_cap_and_uses_remaining_slot(monkeypatch):
+    monkeypatch.setattr("tripweave.planning_research.MAX_SEARCHES", 5)
     calls, searches = [], []
     pairs = [(pid, day) for pid in ("p0", "p1") for day in (1, 2)]
 
@@ -239,15 +240,66 @@ async def test_recovery_respects_total_search_cap_and_does_not_reset_it():
             return completion(
                 [("search_place_information", {"place_id": pid, "day": day}) for pid, day in pairs]
             )
-        assert len(calls) == 2
+        if len(calls) == 3:
+            prompt = json.loads(body["messages"][-1]["content"])
+            assert [(t["place_id"], t["day"]) for t in prompt["recovery_tasks"]] == [pairs[0]]
         return final(body, [])
 
     result, usage, _ = await run_research(
         provider, [need(place_id=pid, day=day) for pid, day in pairs]
     )
-    assert result["outcome"] == "incomplete" and usage.requests == 2
-    assert result["search_calls"] == len(searches) == 4
-    assert any(d["code"] == "search_budget_exhausted" for d in result["diagnostics"])
+    assert result["outcome"] == "needs_information" and usage.requests == 3
+    assert result["search_calls"] == len(searches) == 5
+    assert {
+        (d["place_id"], d["day"])
+        for d in result["diagnostics"]
+        if d["code"] == "search_budget_exhausted"
+    } == set(pairs[1:])
+
+
+async def test_recovery_prioritizes_required_stop_in_bounded_batch():
+    searches, recoveries = [], []
+    requested_ids = ["p1", "p2", "p3", "p4", "p0"]
+    needs = [need(place_id=pid) for pid in requested_ids]
+
+    def provider(request):
+        if request.url.host != "api.deepseek.com":
+            return map_response(request)
+        if request.url.path.endswith("/tools/search"):
+            searches.append(request)
+            return sources() if len(searches) > 5 else httpx2.Response(200, json={"results": []})
+        body = json.loads(request.content)
+        context = json.loads(body["messages"][-1]["content"])
+        if "research_report" in tool_names(body):
+            if "tasks" in context:
+                return final(body, [])
+            recoveries.extend(task["place_id"] for task in context["recovery_tasks"])
+            return final(body, [fact()])
+        if "review_report" in tool_names(body):
+            return planner_completion(
+                "review_report", {"summary": "合成通过", "suggestions": []}, 1
+            )
+        return planner_completion(
+            "draft_proposal",
+            packet(itinerary(), needs=needs if context["task"] == "first_draft" else []),
+            1,
+        )
+
+    result = await run_plan(
+        requirements(must_visit=["接口景点0"]),
+        "deepseek",
+        configured(),
+        transport=httpx2.MockTransport(provider),
+    )
+    assert result["outcome"] == "ready", result
+    assert len(searches) == result["research_search_calls"] == 8
+    assert recoveries == ["p0", "p1", "p2"]
+    assert {f["place_id"] for f in result["research_facts"] if f["status"] == "found"} == {"p0"}
+    assert {
+        d["place_id"]
+        for d in result["research_diagnostics"]
+        if d["code"] == "search_budget_exhausted"
+    } == {"p3", "p4"}
 
 
 async def test_transient_search_timeout_can_recover_without_claiming_data_is_absent():

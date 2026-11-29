@@ -31,17 +31,24 @@ class AttractionRanking(BaseModel):
     attractions: list[RankedAttraction] = Field(max_length=MAX_POOL_SIZE)
 
 
-async def discover_candidates(req: Requirements, maps: MapClient) -> list[dict]:
-    custom = re.split(r"[、，,;；\n]+", req.custom_interests)
-    themes = re.split(r"[、，,;；\n]+", req.interests)
+def attraction_keywords(req: Requirements, *, limit: int) -> list[str]:
+    interests = re.split(r"[、，,;；\n]+", f"{req.custom_interests}\n{req.interests}")
     aliases = {
+        "城市漫步": "街区",
         "历史人文": "博物馆",
         "室内展览": "展览馆",
         "自然公园": "公园",
         "江景夜色": "风景名胜",
+        "园林": "古典园林",
+        "美食探索": "",
     }
-    keywords = list(dict.fromkeys(term.strip() for term in custom + themes if term.strip()))[:3]
-    keywords = list(dict.fromkeys([aliases.get(term, term) for term in keywords] + ["著名景点"]))
+    terms = (value.strip() for value in interests)
+    keywords = (aliases.get(term, term) for term in terms)
+    return list(dict.fromkeys(keyword for keyword in keywords if keyword))[:limit]
+
+
+async def discover_candidates(req: Requirements, maps: MapClient) -> list[dict]:
+    keywords = dict.fromkeys([*attraction_keywords(req, limit=3), "著名景点"])
     groups = []
     for keyword in keywords:
         groups.append(await maps.search(keyword, req.city, "110000|140100", 20, detailed=True))

@@ -175,7 +175,7 @@ class Stop(BaseModel):
     day: int = Field(ge=1, le=7)
     place_id: str
     start_time: Clock = Field(
-        description="到达并开始本站的时刻，不是从上一站出发的时刻，目的地当地时间"
+        description="本站活动开始的目的地当地时刻。抵达时刻填transfer.arrival_time，抵达后可以先休息"
     )
     end_time: Clock = Field(
         description="结束本站的时刻，也是前往下一站的最早出发时刻，目的地当地时间"

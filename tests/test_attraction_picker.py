@@ -8,6 +8,7 @@ from test_real_planner import configured
 
 import tripweave.attraction_picker as picker
 from tripweave.domain import Requirements
+from tripweave.real_planner import discover_attractions
 from tripweave.settings import Settings
 
 
@@ -48,6 +49,24 @@ async def test_discovery_combines_custom_interests_and_popular_places_without_du
     assert len(ids) == len(set(ids)) <= 60
     # A large theme group cannot crowd the general popular-attraction query out of the pool.
     assert "p400" in ids
+
+
+async def test_direct_planning_retrieves_preferred_gardens_before_generic_places():
+    calls = []
+    garden = {**attraction(0), "name": "测试古典园林", "type": "园林"}
+
+    class Maps:
+        async def search(self, keyword, city, types, limit):
+            calls.append((keyword, city, types, limit))
+            return [garden, attraction(1)] if keyword == "古典园林" else [attraction(1)]
+
+    req = Requirements(
+        date="2026-11-21", city="苏州", interests="历史人文", custom_interests="园林"
+    )
+    result = await discover_attractions(req, Maps())
+
+    assert [keyword for keyword, *_ in calls] == ["古典园林", "博物馆"]
+    assert result == [garden, attraction(1)]
 
 
 async def test_ranking_uses_preferences_and_real_ratings_but_rejects_unknown_and_duplicate_ids():

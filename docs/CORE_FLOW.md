@@ -1,6 +1,6 @@
 # 当前核心链路与阅读备注
 
-2026-11-28 按 `e0f8f01` 核对。LangGraph 调度排程、定向事实研究和独立校验。初始选景排序与短摘要仍是 HTTP 函数流水线。 [项目进度](PROJECT_PLAN.md) · [多 Agent 架构](MULTI_AGENT_PLAN.md) · [校验协商](REVIEW_NEGOTIATION.md) · [验收记录](evaluations/V02_QA.md)
+2026-11-29 更新兴趣检索、定向研究恢复和时间字段。LangGraph 调度排程、定向事实研究和独立校验。初始选景排序与短摘要仍是 HTTP 函数流水线。 [项目进度](PROJECT_PLAN.md) · [多 Agent 架构](MULTI_AGENT_PLAN.md) · [校验协商](REVIEW_NEGOTIATION.md) · [验收记录](evaluations/V02_QA.md)
 
 ## 整体链路
 
@@ -34,7 +34,7 @@
 - `visit_constraints`最多10项，每项有稳定`constraint_id`、地点ID或明确名称、最短停留及一个或多个完整停留窗口。普通窗口任选一个；`fixed=true`是唯一精确预约窗口，必须按原起止时刻以`booking`安排。不能把“可用窗口”只理解成进门时间。
 - 复杂自由文本`notes`仍会交给模型，但目前没有自动把任意自然语言规则可靠提取为结构化硬约束。重要日期/时间要求应填写结构化表单。
 
-初始协作选景仍按既有流程：`discover_candidates`最多4个地图关键词、60个候选；`rank_candidates`一次模型HTTP请求排序并按输入主体ID分组；`make_batch`取未看过的最多5个体验，网页检索后整理短介绍与适合人群。照片来自高德，不发给模型识图。缺摘要/照片如实提示，耗尽只指本轮候选池。
+直接排程和协作选景共用兴趣关键词规则。用户自定义兴趣优先，其次是所选主题。直接排程常规查两个关键词，候选为空时可补一次通用景点查询。协作选景的 `discover_candidates` 最多用四个地图关键词收集 60 个候选。随后 `rank_candidates` 一次模型请求排序并按主体 ID 分组，`make_batch` 取未看过的最多五个体验，网页检索后整理短介绍与适合人群，优先突出来源支持且贴合用户兴趣的体验。照片来自高德，缺摘要或照片时如实提示。耗尽只指本轮候选池。
 
 源码入口：[attraction_picker.py](../tripweave/attraction_picker.py)、[attraction_research.py](../tripweave/attraction_research.py)。这些函数尚未迁移成自主推荐Agent，和下文按需事实研究是不同阶段。
 
@@ -56,7 +56,7 @@
 | `prepare_evidence` | 高德解析出发点、酒店、必去和约束地点，加载可信选景快照；按已核实身份再次预检，并核对固定承诺之间的必要交通。 | 硬冲突结束；其余到`propose` |
 | `propose` | 排程读取需求、证据和当前草稿。首稿用 `DraftProposal`，能定位日期的修订用 `patch`，生成的草稿即时保存。 | 到 `collect_queries`，预算或合同错误时保留已有草稿并结束 |
 | `collect_queries` | 程序检查草稿结构、执行或复用地图清单，符合条件时补查酒店两日衔接，并记录实际交通方式及轻检错误码。 | 关键缺口交研究，影响安排的证据或问题交排程，其余做全程检查 |
-| `research_information` | 程序预取指定地点、日期和字段的来源，研究 Agent 提取事实。每次进入最多 5 次搜索和一次恢复。同一地点、日期、字段累计最多两次实际搜索。 | 事实或缺口交排程，重复请求已知资料时继续检查，仍缺关键事实或服务异常时记录结束原因 |
+| `research_information` | 程序预取指定地点、日期和字段的来源，研究 Agent 提取事实。每次进入最多 8 次搜索和一次恢复，剩余搜索优先给必去、预约地点。同一地点、日期、字段累计最多两次实际搜索。 | 事实和剩余缺口交排程，重复请求已知资料时继续检查，仍缺关键事实或服务异常时记录结束原因 |
 | `check_candidate` | Python检查整份候选，以及已声明关键事实是否适用于实际安排日期。 | 初次通过到`review_candidate`；已有协商回应则到`adjudicate_review`；可修草稿回`propose`；关键事实仍缺失或轮数耗尽结束 |
 | `review_candidate` | 独立校验Agent读取完整多天安排、用户要求与已知证据，最多5条意见须定位具体站点。 | 无意见ready；有意见到`respond_to_review`；预算不足未完成 |
 | `respond_to_review` | 排程逐条解释采纳或拒绝的原因，有修订时返回涉及日期的补丁。 | 经 `collect_queries` 执行必要查询，再做全量检查后复核 |
@@ -102,7 +102,7 @@ PlanningInformationRequest(
 
 模型声明某字段为关键缺口后，移到其他日期也需对应日期的资料。程序以 `critical_fact_date_missing` 指出仍缺的字段。当前覆盖已声明关键的字段及结构化要求。
 
-时间含义：需求`start_time`为每日从当天起点出发的时刻；站点`start_time`为到达并开始本站，酒店亦然；上一站`end_time`为下一段最早出发时刻。站间留白分为路程、额外缓冲和明确休息，不能重复占用。纯休息用留白表达，不计景点数和游玩时长；正餐供应未知时标注附近自选和待确认，不凭餐饮分类推定菜单。这些提示词说明不等于新增菜单或休息事实校验。
+需求的 `start_time` 是每日期望出发时刻。各站通过 `transfer.departure_time` 和 `transfer.arrival_time` 记录拟定出发和抵达的时刻，站点 `start_time` 记录活动开始，前一站 `end_time` 是下一段可出发的最早时刻。路程、缓冲和休息各自计量。纯休息写入相应的 `rest_before` 或 `rest_after`，不计入景点数和游玩时长。正餐供应未知时标注附近自选和待确认。
 
 ## 六、结果、持久化与接受
 

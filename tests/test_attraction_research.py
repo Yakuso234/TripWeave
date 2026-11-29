@@ -16,6 +16,7 @@ async def test_recommendations_cite_only_real_sources_for_the_same_attraction():
         body = json.loads(request.content)
         if request.url.path.endswith("/tools/search"):
             assert "私人备注" not in body["query"]
+            assert "常设展" not in body["query"]
             assert "游玩特色" in body["query"] and "适合人群" in body["query"]
             assert "预约" not in body["query"]
             return httpx2.Response(
@@ -31,6 +32,9 @@ async def test_recommendations_cite_only_real_sources_for_the_same_attraction():
                     ]
                 },
             )
+        system, user = body["messages"]
+        assert "资料支持时，优先介绍贴合用户兴趣的体验" in system["content"]
+        assert json.loads(user["content"])["custom_interests"] == "常设展"
         result = {
             "recommendations": [
                 {
@@ -53,7 +57,7 @@ async def test_recommendations_cite_only_real_sources_for_the_same_attraction():
         )
 
     options = [{"id": f"p{i}", "name": f"景点{i}", "address": "", "area": ""} for i in range(6)]
-    req = Requirements(date="2026-11-10", notes="私人备注")
+    req = Requirements(date="2026-11-10", notes="私人备注", custom_interests="常设展")
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as client:
         assert "有 3 个景点介绍或人群资料不足" in await research_attractions(
             req, options, configured(), client

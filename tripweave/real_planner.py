@@ -24,6 +24,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from .api_cost import estimate_cost
+from .attraction_picker import attraction_keywords
 from .domain import Itinerary, Requirements, Stop, clock, minutes
 from .draft_contracts import (
     DraftPatchError,
@@ -82,13 +83,13 @@ def same_city(origin: dict, place: dict) -> bool:
 
 
 async def discover_attractions(req: Requirements, maps: MapClient) -> list[dict]:
-    keywords = [
-        "博物馆" if "人文" in req.interests or "展览" in req.interests else "景点",
-        "公园" if "自然" in req.interests else "风景名胜",
-    ]
+    keywords = list(dict.fromkeys([*attraction_keywords(req, limit=2), "景点", "风景名胜"]))[:2]
     attractions = {}
-    for query in dict.fromkeys(keywords):
+    for query in keywords:
         for place in await maps.search(query, req.city, "110000|140000", 8):
+            attractions.setdefault(place["id"], place)
+    if not attractions and "景点" not in keywords:
+        for place in await maps.search("景点", req.city, "110000|140000", 8):
             attractions.setdefault(place["id"], place)
     return list(attractions.values())
 
@@ -1572,6 +1573,10 @@ async def run_planning_graph(
         if eligible:
             data["research_history"] = state["research_facts"]
             data["research_feedback"] = state.get("research_diagnostics", [])
+            required_ids = {place["id"] for place in data.get("must_visit", [])}
+            if booking := data.get("booking"):
+                required_ids.add(booking["id"])
+            eligible.sort(key=lambda need: need.place_id not in required_ids)
             rounds += 1
             record({"research_rounds": rounds})
             report = await researcher(eligible, research_attempts)

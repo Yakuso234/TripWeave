@@ -28,6 +28,7 @@ async def test_actual_requests_use_first_draft_then_evidence_revision_instructio
         context = json.loads(body["messages"][-1]["content"])
         phases.append(context["task"])
         assert "需求分为三类" in system and "strict_preferences" in system
+        assert "arrival_time填14:28，stop.start_time填14:35" in system
         assert "respond_to_review" not in system
         if context["task"] == "first_draft":
             assert "本阶段只提出一份供证据核验的完整初稿" in system
@@ -61,13 +62,17 @@ def test_local_planning_instructions_only_expose_the_patch_output_contract():
     instructions = planner_instructions("revision", scoped=True)
     assert "revision_days" in instructions and "patch.days" in instructions
     assert "修订阶段输出DraftProposal" not in instructions
+    assert "同时交draft" not in instructions
 
 
 def test_review_response_keeps_authority_rules_and_uses_its_own_contract():
     instructions = planner_instructions("review_response")
     assert "使用respond_to_review输出合同" in instructions
     assert "修订阶段输出DraftProposal" not in instructions
-    assert "提交前逐天自查计数" in instructions
+    assert "information_needs" not in instructions
+    assert "同时交draft" not in instructions
+    assert "提交前逐天自查计数" not in instructions
+    assert "arrival_time填14:28，stop.start_time填14:35" in instructions
     assert "本阶段只提出" not in instructions
     assert "需求分为三类" in instructions
     assert "保留必去景点、必要停留、正餐和明确休息" in instructions
