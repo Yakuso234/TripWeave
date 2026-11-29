@@ -29,12 +29,26 @@ class ReviewPosition(Contract):
     place_id: str = Field(min_length=1, max_length=64)
 
 
+class ReviewNoteIssue(Contract):
+    excerpt: str = Field(
+        min_length=1,
+        max_length=1000,
+        pattern=r"\S",
+        description="从当前站点reason逐字引用的交通说明片段，不添加引号",
+    )
+
+
 class ReviewSuggestion(Contract):
     suggestion_id: str = Field(min_length=1, max_length=40)
     positions: list[ReviewPosition] = Field(min_length=1, max_length=14)
     concern: str = Field(min_length=1, max_length=600)
     requirement_basis: str = Field(min_length=1, max_length=600)
     proposed_change: str = Field(min_length=1, max_length=600)
+    note_issue: ReviewNoteIssue | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="仅交通说明有误、行程本身可行时填写；positions只引用该站",
+    )
 
 
 class ReviewReport(Contract):
@@ -55,9 +69,19 @@ class ReviewDecision(Contract):
     reason: str = Field(min_length=1, max_length=1000)
 
 
+class StopNoteEdit(Contract):
+    suggestion_id: str = Field(min_length=1, max_length=40)
+    reason: str = Field(
+        min_length=1, max_length=1000, pattern=r"\S", description="修正后的完整站点说明"
+    )
+
+
 class PlannerReviewResponse(Contract):
     decisions: list[ReviewDecision] = Field(min_length=1, max_length=5)
     patch: ItineraryPatch | None = None
+    note_edits: list[StopNoteEdit] = Field(
+        default_factory=list, max_length=5, exclude_if=lambda value: not value
+    )
     query_requests: list[QueryRequest] = Field(default_factory=list, max_length=24)
 
     @model_validator(mode="after")
@@ -66,14 +90,19 @@ class PlannerReviewResponse(Contract):
         if len(ids) != len(set(ids)):
             raise ValueError("每条意见只回应一次")
         revised = any(d.action == "revise" for d in self.decisions)
-        if revised != (self.patch is not None):
+        if revised != bool(self.patch is not None or self.note_edits):
             raise ValueError("有采纳意见时返回改动；全部拒绝时不能夹带修改")
         return self
 
 
 REVIEW_INSTRUCTIONS = (
     REQUIREMENT_POLICY + "你是独立旅行校验Agent。采用program_issues和route_table的已计算结果，"
-    "不重复演算、复述全程或补造证据。有程序问题不可放行。按以下三项核对："
+    "不重复演算、复述全程或补造证据。有程序问题不可放行。按以下三项核对。"
+    "先逐段看route_table中与路线同列的stop_reason，判断原话说的是这整段、其中一段、等待时间，还是明确的待查假设。"
+    "例如‘步行10分钟到地铁站’里的10分钟是步行；只有确实把缺证据的交通方式或耗时说成事实时才提意见。"
+    "例如备注说‘地铁10分钟’，而该段路线表仅有步行28分钟，须在本次审查指出。"
+    "已核实路线满足行程且只需修正该站交通说明时，填note_issue.excerpt逐字引用原句，positions只填该站。"
+    "同一站的纯说明问题合为一条。要改该站时刻或实际行程时，合为一条普通意见，省略note_issue。"
     "①用户不可突破的条件，尤其notes/custom_*及本轮revision_request中的语义限制。"
     "②完整多天安排的实际体验。对照preference_deviations和review_focus，检查正餐、休息、游玩强度。"
     "普通交通缓冲不足5分钟仅作轻量建议，单独不构成修订理由；上界不能写成实际缓冲。"
@@ -97,28 +126,50 @@ RESPONSE_INSTRUCTIONS = (
     "保留revision_request中的用户本次修改意图，其优先于一般或长期偏好。"
     "意见是建议，不高于用户硬要求；不得删改必去、预约、锁定时间和明确不可突破条件。"
     "普通节奏和期望金额允许具体解释后权衡，不能仅因超过软目标而判失败。"
-    "认为有道理则修订，参考所有日期防止新的冲突。只要有revise，返回patch；"
-    "patch.days每项包含被替换日期的完整stops，只改采纳意见所涉及的日期。"
+    "认为有道理则修订，参考所有日期防止新的冲突。采纳带note_issue的意见时，"
+    "逐项在note_edits返回suggestion_id和修正后的完整reason，保留其他已有安排理由。"
+    "只采纳这类意见时省略patch和query_requests。采纳普通意见时返回patch。"
+    "patch.days每项包含被替换日期的完整stops，只改采纳的普通意见所涉及的日期。"
+    "同时提交patch和note_edits时，patch须原样保留note_edits所引用的站，以便程序合并。"
     "更换自动酒店时另含hotel_revision_days中的所有受影响日期。只改行程摘要时可给空days及summary。"
-    "全部decline时patch留空，程序原样保留草稿。"
+    "全部decline时patch和note_edits均留空，程序原样保留草稿。"
     "不修改必须说明具体用户需求、现有安排或证据为何支持原案，不用泛泛理由。"
     "修订新增路段或需要餐饮时，用query_requests提交结构化清单，不直接调用普通工具。"
     "这是一轮协商，不直接宣布已通过；程序重新校验，随后校验Agent复核。"
 )
 
 
-def validate_positions(report: ReviewReport, *drafts: Itinerary):
-    known = set()
-    for draft in drafts:
-        counters = {}
-        for stop in draft.stops:
-            counters[stop.day] = counters.get(stop.day, 0) + 1
-            known.add((stop.day, counters[stop.day], stop.place_id))
+def _position_key(position: ReviewPosition):
+    return (position.day, position.stop_number, position.place_id)
+
+
+def _stops_by_position(draft: Itinerary):
+    stops = {}
+    counters = {}
+    for stop in draft.stops:
+        counters[stop.day] = counters.get(stop.day, 0) + 1
+        stops[(stop.day, counters[stop.day], stop.place_id)] = stop
+    return stops
+
+
+def validate_positions(report: ReviewReport, draft: Itinerary, *earlier_drafts: Itinerary):
+    current = _stops_by_position(draft)
+    known = current.keys() | {
+        key for earlier in earlier_drafts for key in _stops_by_position(earlier)
+    }
+    note_positions = set()
     for suggestion in report.suggestions:
-        if any((p.day, p.stop_number, p.place_id) not in known for p in suggestion.positions):
+        if any(_position_key(p) not in known for p in suggestion.positions):
             raise ReviewContractError(
                 "校验意见引用了不存在的日期、站序或地点，未作为规划分歧处理。"
             )
+        if suggestion.note_issue is not None:
+            key = _position_key(suggestion.positions[0])
+            if len(suggestion.positions) != 1 or key not in current or key in note_positions:
+                raise ReviewContractError("每条交通说明意见须引用当前草稿中唯一且不同的站点。")
+            if suggestion.note_issue.excerpt not in current[key].reason:
+                raise ReviewContractError("交通说明意见的引文须与当前站点说明原文一致。")
+            note_positions.add(key)
 
 
 def validate_response(response: PlannerReviewResponse, report: ReviewReport):
@@ -126,6 +177,31 @@ def validate_response(response: PlannerReviewResponse, report: ReviewReport):
         s.suggestion_id for s in report.suggestions
     }:
         raise ReviewContractError("规划Agent未逐条回应原校验意见，或引用了未知意见ID。")
+    adopted = {d.suggestion_id for d in response.decisions if d.action == "revise"}
+    note_ids = {s.suggestion_id for s in report.suggestions if s.note_issue is not None} & adopted
+    edited_ids = {edit.suggestion_id for edit in response.note_edits}
+    if edited_ids != note_ids or len(edited_ids) != len(response.note_edits):
+        raise ReviewContractError("说明修订须逐条对应已采纳的交通说明意见。")
+    if bool(adopted - note_ids) != (response.patch is not None):
+        raise ReviewContractError("仅采纳普通意见时才使用按日补丁修改行程。")
+    if note_ids and not (adopted - note_ids) and response.query_requests:
+        raise ReviewContractError("仅修改交通说明时无需提交新查询。")
+
+
+def apply_review_note_edits(original, draft, response, report):
+    original_stops = _stops_by_position(original)
+    suggestions = {s.suggestion_id: s for s in report.suggestions}
+    stops = list(draft.stops)
+    for edit in response.note_edits:
+        suggestion = suggestions[edit.suggestion_id]
+        old = original_stops[_position_key(suggestion.positions[0])]
+        matches = [index for index, stop in enumerate(stops) if stop == old]
+        if len(matches) != 1:
+            raise ReviewContractError("按日修订改变了交通说明引用的站点，无法合并独立说明修改。")
+        if edit.reason.strip() == old.reason.strip():
+            raise ReviewContractError("采纳交通说明意见后须提交修改后的说明。")
+        stops[matches[0]] = old.model_copy(update={"reason": edit.reason})
+    return draft.model_copy(update={"stops": stops})
 
 
 def compact_review_context(context):
@@ -201,6 +277,12 @@ def compact_review_context(context):
         }
 
     place_fields = ("id", "name", "type", "area", "address", "rating")
+    reasons = {}
+    counters = {}
+    for stop in draft["stops"]:
+        day = stop["day"]
+        counters[day] = counters.get(day, 0) + 1
+        reasons[(day, counters[day], stop["place_id"])] = stop["reason"]
     focus = [
         {"day": row["day"], "stop_number": row["stop_number"], "kind": kind}
         for row in routes
@@ -216,6 +298,13 @@ def compact_review_context(context):
     ]
     return {
         **context,
+        "route_table": [
+            {
+                **row,
+                "stop_reason": reasons.get((row["day"], row["stop_number"], row["destination_id"])),
+            }
+            for row in routes
+        ],
         "queried_data": compact_data,
         "known_places": [
             {key: place[key] for key in place_fields if key in place}

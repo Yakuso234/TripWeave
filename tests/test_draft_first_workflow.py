@@ -389,7 +389,10 @@ async def test_restaurant_results_skip_replanning_except_when_decisive_or_draft_
     assert result["outcome"] == "ready" and result["itinerary"] == plan, result
     assert len(planning) == (3 if mode in {"required", "hard_overlap"} else 2)
     assert len(search_calls) == len(reviews) == 1 and reviews[0]["program_issues"] == []
-    assert reviews[0]["route_table"] == result["route_table"]
+    assert [
+        {key: value for key, value in route.items() if key != "stop_reason"}
+        for route in reviews[0]["route_table"]
+    ] == result["route_table"]
     assert [r["status"] for r in result["route_table"]] == ["map_estimate", "same_place"]
     meal_evidence = reviews[0]["meal_query_results"]
     if mode == "failed":

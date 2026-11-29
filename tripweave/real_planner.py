@@ -52,6 +52,7 @@ from .planning_review import (
     ReviewContractError,
     ReviewReport,
     ReviewSession,
+    apply_review_note_edits,
     validate_positions,
     validate_response,
 )
@@ -1805,16 +1806,22 @@ async def run_planning_graph(
             }
         )
         validate_response(response, report)
+        original = state["candidate"]
         revised = None
         if response.patch is not None:
             adopted = {d.suggestion_id for d in response.decisions if d.action == "revise"}
             days = {
-                p.day for s in report.suggestions if s.suggestion_id in adopted for p in s.positions
+                p.day
+                for s in report.suggestions
+                if s.suggestion_id in adopted and s.note_issue is None
+                for p in s.positions
             }
             try:
-                revised = apply_itinerary_patch(req, state["candidate"], response.patch, days)
+                revised = apply_itinerary_patch(req, original, response.patch, days)
             except DraftPatchError as exc:
                 raise ReviewContractError(str(exc)) from None
+        if response.note_edits:
+            revised = apply_review_note_edits(original, revised or original, response, report)
         trace.append(
             {
                 "event": "review_response",
