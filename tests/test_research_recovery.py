@@ -204,6 +204,75 @@ async def test_empty_search_uses_changed_query_once_and_recovers_from_new_source
 
 
 @pytest.mark.parametrize(
+    "first_scope,code",
+    [
+        (
+            {"basis": "unconfirmed", "detail": "平日16:00停止入馆，延时开放另见公告。"},
+            "date_not_applicable",
+        ),
+        (
+            {
+                "basis": "dated",
+                "start_date": "2026-09-24",
+                "end_date": "2026-09-24",
+                "detail": "9月24日开放安排。",
+            },
+            "date_not_applicable",
+        ),
+        (None, "date_scope_missing"),
+    ],
+)
+async def test_suzhou_visit_date_is_independent_of_source_coverage(first_scope, code):
+    holiday_scope = {
+        "basis": "dated",
+        "start_date": "2026-09-25",
+        "end_date": "2026-09-27",
+        "detail": "中秋三天本馆延时开放。",
+    }
+    regular = "常规16:00停止入馆。9月24日同上，延时开放另见公告。"
+    holiday = "9月25日至27日中秋期间，本馆19:00停止入馆。"
+    stages = []
+
+    def provider(request):
+        body = json.loads(request.content)
+        if request.url.path.endswith("/tools/search"):
+            return sources(regular + "\n\n" + holiday if first_scope is None or stages else regular)
+        if "research_search_plan" in tool_names(body):
+            return search_plan_reply(body)
+        first = not stages
+        stages.append("extract" if first else "recover")
+        if not first:
+            prompt = json.loads(body["messages"][-1]["content"])
+            assert prompt["validation_feedback"][0]["code"] == code
+        return final(
+            body,
+            [
+                fact(
+                    field="last_admission",
+                    windows=[],
+                    value="最晚入场时刻",
+                    last_admission="16:00" if first else "19:00",
+                    citations=[{"source_id": 1, "paragraph_ids": [1 if first else 2]}],
+                    date_scope=first_scope if first else holiday_scope,
+                )
+            ],
+        )
+
+    result, _, _ = await run_research(
+        provider,
+        [need(fields=["last_admission"], question="苏博本馆中秋当天18:30能否入场？")],
+        prefetch=True,
+        visit_date="2026-09-26",
+    )
+    assert stages == ["extract", "recover"]
+    assert result["search_calls"] == (1 if first_scope is None else 2)
+    resolved = result["facts"][0]
+    assert resolved["date"] == "2026-09-26"
+    assert resolved["date_scope"] == holiday_scope
+    assert resolved["last_admission"] == "19:00"
+
+
+@pytest.mark.parametrize(
     "place_id, source_id, fetch_status, different_date",
     [
         ("p0", 1, 200, False),

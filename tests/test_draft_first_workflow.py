@@ -634,7 +634,13 @@ async def test_local_repair_keeps_unaffected_day_exactly_and_rejects_out_of_scop
             return reply("review_report", {"summary": "合成通过", "suggestions": []})
         context = json.loads(body["messages"][-1]["content"])
         current = deepcopy(broken)
-        if any(i["code"] == "connection" for i in context.get("validation_issues", [])):
+        if len(calls) == 2:
+            # The evidence pass sees the conflict, but this synthetic planner
+            # leaves it unresolved. Full validation must request a scoped repair.
+            assert "revision_days" not in context
+            assert any(i["code"] == "connection" for i in context["validation_issues"])
+        elif len(calls) == 3:
+            assert any(i["code"] == "connection" for i in context["validation_issues"])
             assert context["revision_days"] == [1]
             current = deepcopy(plan)
             if changes_outside_scope:

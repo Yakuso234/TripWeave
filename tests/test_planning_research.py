@@ -49,6 +49,7 @@ def fact(**changes):
         "day": 1,
         "field": "opening_hours",
         "status": "found",
+        "date_scope": {"basis": "recurring", "detail": "普通散客的常规参观规则适用于本次日期。"},
         "value": "09:00至17:00开放。",
         "citations": [citation()],
         "windows": [{"day": 1, "start_time": "09:00", "end_time": "17:00"}],
@@ -131,7 +132,14 @@ def sources(quote=QUOTE):
 
 
 async def run_research(
-    provider, needs=None, *, settings=None, usage=None, on_progress=None, **research_options
+    provider,
+    needs=None,
+    *,
+    settings=None,
+    usage=None,
+    on_progress=None,
+    visit_date="2026-11-21",
+    **research_options,
 ):
     settings = settings or configured()
     usage = usage or RunUsage()
@@ -153,7 +161,7 @@ async def run_research(
         result = await research_missing_information(
             model,
             needs or [need()],
-            Requirements(date="2026-11-21", days=2, notes="PRIVATE-NOTES-DO-NOT-SEARCH"),
+            Requirements(date=visit_date, days=2, notes="PRIVATE-NOTES-DO-NOT-SEARCH"),
             PLACES,
             settings,
             usage,
@@ -434,6 +442,12 @@ def test_numbered_citations_bind_visitor_date_scope_and_venue_specific_rules_on_
                     place_id=place_id,
                     field=field,
                     value=f"普通散客，9月26日：{value}",
+                    date_scope={
+                        "basis": "dated",
+                        "start_date": "2026-09-25",
+                        "end_date": "2026-09-27",
+                        "detail": "9月25日至27日",
+                    },
                     windows=[],
                     citations=[citation(paragraph_ids=(2, paragraph_id))],
                     **{typed_field: value},

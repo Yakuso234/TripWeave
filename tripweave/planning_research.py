@@ -281,6 +281,10 @@ async def research_missing_information(
                 "首次输出每个任务字段一个fact；恢复时只输出每个recovery_tasks字段一个fact。"
                 "found在citations逐项给出该地点日期的source_id和paragraph_ids，value概括这些段落支持的事实。"
                 "馆区、日期或适用人群若写在另一段，连同规则所在段落一起引用。"
+                "每条found须填写date_scope。dated按原文规则起止日填start_date和end_date，单日两端相同；"
+                "recurring在detail说明常规适用日、例外以及本次为何可用。发布日期和任务date不能充当生效日期。"
+                "如查节假日晚间而材料只有平日截止、延时另见公告，返回unknown，date_scope.basis填unconfirmed，"
+                "detail说明缺哪天的公告，unknown_reason填date_not_applicable；其他字段独立判断。"
                 "unknown保持value、citations及时间结构为空，填写unknown_reason和unknown_detail。"
                 "区分field_not_stated（返回内容未写该字段）、content_unrelated（内容不相关）、"
                 "excerpt_insufficient（摘要不足）、sources_conflict（来源冲突）、date_not_applicable（日期不适用）或other。"
@@ -584,6 +588,7 @@ async def research_missing_information(
             "search_connection_error",
         }
         extract_codes = {
+            "date_scope_missing",
             "field_missing",
             "field_duplicated",
             "source_id_invalid",

@@ -358,6 +358,105 @@ def preference_deviations(req, output, data, maps, metrics=None):
     return deviations
 
 
+def leg_timing_issues(
+    day: int,
+    stop_number: int,
+    stop: Stop,
+    previous: dict,
+    target: dict,
+    end: int,
+    travel_minutes: int,
+) -> list[dict]:
+    issues = []
+
+    def fail(code, message, **details):
+        issues.append({"category": "draft_error", "code": code, "message": message, **details})
+
+    timing = stop.transfer
+    departure = minutes(timing.departure_time) if timing else end
+    if departure < end:
+        fail(
+            "departure_before_previous_end",
+            f"第{day}天第{stop_number}站：实际出发{clock(departure)}早于上一站结束{clock(end)}",
+            day=day,
+            stop_number=stop_number,
+            place_id=stop.place_id,
+            departure_time=clock(departure),
+            previous_end=clock(end),
+        )
+    minimum_arrival = departure + travel_minutes
+    if timing and minutes(timing.arrival_time) < minimum_arrival:
+        fail(
+            "transfer_duration",
+            f"第{day}天第{stop_number}站：{timing.departure_time}出发、{timing.arrival_time}到达，所留时间不足地图所需{travel_minutes}分钟",
+            day=day,
+            stop_number=stop_number,
+            place_id=stop.place_id,
+            field="transfer.arrival_time",
+            departure_time=timing.departure_time,
+            scheduled_arrival=timing.arrival_time,
+            available_minutes=minutes(timing.arrival_time) - departure,
+            travel_minutes=travel_minutes,
+            shortfall_minutes=minimum_arrival - minutes(timing.arrival_time),
+        )
+    arrival = max(minimum_arrival, minutes(timing.arrival_time)) if timing else minimum_arrival
+    rest_end = arrival
+    if timing:
+        for field, rests, lower, upper in (
+            ("rest_before", timing.rest_before, end if stop_number > 1 else 0, departure),
+            ("rest_after", timing.rest_after, arrival, minutes(stop.start_time)),
+        ):
+            previous_rest_end = lower
+            for rest_number, rest in sorted(
+                enumerate(rests, 1), key=lambda item: item[1].start_time
+            ):
+                start_rest, end_rest = minutes(rest.start_time), minutes(rest.end_time)
+                if start_rest < previous_rest_end or end_rest > upper:
+                    fail(
+                        "rest_timing",
+                        f"第{day}天第{stop_number}站：{field}第{rest_number}段休息{rest.start_time}–{rest.end_time}与上一站、交通或下一站冲突",
+                        day=day,
+                        stop_number=stop_number,
+                        place_id=stop.place_id,
+                        field=f"transfer.{field}[{rest_number - 1}]",
+                        expected_start_not_before=lower,
+                        expected_end_not_after=upper,
+                        actual_start=rest.start_time,
+                        actual_end=rest.end_time,
+                    )
+                previous_rest_end = max(previous_rest_end, end_rest)
+            if field == "rest_after" and rests:
+                rest_end = max(rest_end, max(minutes(r.end_time) for r in rests))
+    earliest = rest_end
+    if minutes(stop.start_time) < earliest:
+        day_offset, minute_of_day = divmod(earliest, 24 * 60)
+        arrival_time = clock(minute_of_day)
+        arrival_label = f"第{day + day_offset}天 {arrival_time}" if day_offset else arrival_time
+        fail(
+            "connection",
+            f"第{day}天第{stop_number}站：从{previous['name']} {clock(departure)}出发，"
+            f"到{target['name']}需{travel_minutes}分钟，"
+            f"原定{stop.start_time}开始，扣除已安排休息后最早{arrival_label}开始本站",
+            day=day,
+            stop_number=stop_number,
+            origin_id=previous["id"],
+            destination_id=target["id"],
+            departure_time=clock(departure),
+            travel_minutes=travel_minutes,
+            buffer_minutes=timing.buffer_minutes if timing else 0,
+            rest_after=[r.model_dump() for r in timing.rest_after] if timing else [],
+            scheduled_start=stop.start_time,
+            available_minutes=minutes(stop.start_time) - departure,
+            required_minutes=earliest - departure,
+            shortfall_minutes=earliest - minutes(stop.start_time),
+            earliest_arrival_day=day + arrival // (24 * 60),
+            earliest_arrival_time=clock(arrival % (24 * 60)),
+            earliest_start_day=day + day_offset,
+            earliest_start_time=arrival_time,
+        )
+    return issues
+
+
 async def validate(req: Requirements, output: Itinerary, data: dict, maps: MapClient) -> list[dict]:
     errors = []
     travel_by_day: dict[int, int | None] = {}
@@ -437,92 +536,9 @@ async def validate(req: Requirements, output: Itinerary, data: dict, maps: MapCl
             travel_minutes = leg["duration_minutes"]
             if travel_by_day[day] is not None:
                 travel_by_day[day] += travel_minutes
-            timing = stop.transfer
-            departure = minutes(timing.departure_time) if timing else end
-            if departure < end:
-                fail(
-                    "departure_before_previous_end",
-                    f"第{day}天第{stop_number}站：实际出发{clock(departure)}早于上一站结束{clock(end)}",
-                    day=day,
-                    stop_number=stop_number,
-                    place_id=stop.place_id,
-                    departure_time=clock(departure),
-                    previous_end=clock(end),
-                )
-            minimum_arrival = departure + travel_minutes
-            if timing and minutes(timing.arrival_time) < minimum_arrival:
-                fail(
-                    "transfer_duration",
-                    f"第{day}天第{stop_number}站：{timing.departure_time}出发、{timing.arrival_time}到达，所留时间不足地图所需{travel_minutes}分钟",
-                    day=day,
-                    stop_number=stop_number,
-                    place_id=stop.place_id,
-                    field="transfer.arrival_time",
-                    departure_time=timing.departure_time,
-                    scheduled_arrival=timing.arrival_time,
-                    available_minutes=minutes(timing.arrival_time) - departure,
-                    travel_minutes=travel_minutes,
-                    shortfall_minutes=minimum_arrival - minutes(timing.arrival_time),
-                )
-            arrival = (
-                max(minimum_arrival, minutes(timing.arrival_time)) if timing else minimum_arrival
+            errors.extend(
+                leg_timing_issues(day, stop_number, stop, previous, target, end, travel_minutes)
             )
-            rest_end = arrival
-            if timing:
-                for field, rests, lower, upper in (
-                    ("rest_before", timing.rest_before, end if stop_number > 1 else 0, departure),
-                    ("rest_after", timing.rest_after, arrival, minutes(stop.start_time)),
-                ):
-                    previous_rest_end = lower
-                    for rest_number, rest in sorted(
-                        enumerate(rests, 1), key=lambda item: item[1].start_time
-                    ):
-                        start_rest, end_rest = minutes(rest.start_time), minutes(rest.end_time)
-                        if start_rest < previous_rest_end or end_rest > upper:
-                            fail(
-                                "rest_timing",
-                                f"第{day}天第{stop_number}站：{field}第{rest_number}段休息{rest.start_time}–{rest.end_time}与上一站、交通或下一站冲突",
-                                day=day,
-                                stop_number=stop_number,
-                                place_id=stop.place_id,
-                                field=f"transfer.{field}[{rest_number - 1}]",
-                                expected_start_not_before=lower,
-                                expected_end_not_after=upper,
-                                actual_start=rest.start_time,
-                                actual_end=rest.end_time,
-                            )
-                        previous_rest_end = max(previous_rest_end, end_rest)
-                    if field == "rest_after" and rests:
-                        rest_end = max(rest_end, max(minutes(r.end_time) for r in rests))
-            earliest = rest_end
-            if minutes(stop.start_time) < earliest:
-                day_offset, minute_of_day = divmod(earliest, 24 * 60)
-                arrival_time = clock(minute_of_day)
-                arrival_label = (
-                    f"第{day + day_offset}天 {arrival_time}" if day_offset else arrival_time
-                )
-                fail(
-                    "connection",
-                    f"第{day}天第{stop_number}站：从{previous['name']} {clock(departure)}出发，"
-                    f"到{target['name']}需{travel_minutes}分钟，"
-                    f"原定{stop.start_time}开始，扣除已安排休息后最早{arrival_label}开始本站",
-                    day=day,
-                    stop_number=stop_number,
-                    origin_id=previous["id"],
-                    destination_id=target["id"],
-                    departure_time=clock(departure),
-                    travel_minutes=travel_minutes,
-                    buffer_minutes=timing.buffer_minutes if timing else 0,
-                    rest_after=[r.model_dump() for r in timing.rest_after] if timing else [],
-                    scheduled_start=stop.start_time,
-                    available_minutes=minutes(stop.start_time) - departure,
-                    required_minutes=earliest - departure,
-                    shortfall_minutes=earliest - minutes(stop.start_time),
-                    earliest_arrival_day=day + arrival // (24 * 60),
-                    earliest_arrival_time=clock(arrival % (24 * 60)),
-                    earliest_start_day=day + day_offset,
-                    earliest_start_time=arrival_time,
-                )
             if minutes(stop.end_time) <= minutes(stop.start_time) or (
                 "end_time" in req.strict_preferences
                 and minutes(stop.end_time) > minutes(req.end_time)
@@ -1219,6 +1235,11 @@ async def run_planning_graph(
                 req, state["candidate"], data["hotels"], maps.cache
             )
         if phase == "revision":
+            prompt["instruction"] += (
+                "结合本轮validation_issues、route_table与planning_facts一次修订。"
+                "关键资料仍待确认时，按用户偏好决定换可选地点或保留并指明须用户确认的事项；"
+                "必去、已选和固定预约须保留。"
+            )
             prompt["route_table"] = route_table(
                 req, state["candidate"], data["origin"]["id"], maps.cache
             )
@@ -1349,6 +1370,7 @@ async def run_planning_graph(
                     **fact,
                     "status": "unknown",
                     "evidence_status": "unknown",
+                    "date_scope": None,
                     "value": "",
                     "quote": "",
                     "source_ids": [],
@@ -1589,10 +1611,39 @@ async def run_planning_graph(
                     "related_days": missing_days,
                 }
             )
+        if not light_issues and (
+            trip_wide_decision or decision_days or state.get("information_request") or missing
+        ):
+            # Diagnose the current draft while evidence is in flight. The final
+            # validation still checks every leg after the planner edits the draft.
+            day_start = minutes(req.start_time) if "start_time" in req.strict_preferences else 0
+            for day, number, origin, previous_stop, stop in planned_legs(
+                req, draft, data["origin"]["id"]
+            ):
+                route = cached_route(maps.cache, origin, stop.place_id, req.transport)
+                if route is None and origin != stop.place_id:
+                    continue
+                leg_issues = leg_timing_issues(
+                    day,
+                    number,
+                    stop,
+                    maps.places[origin],
+                    maps.places[stop.place_id],
+                    minutes(previous_stop.end_time) if previous_stop else day_start,
+                    route["duration_minutes"] if route else 0,
+                )
+                issues.extend(issue for issue in leg_issues if issue not in issues)
+        request = state.get("information_request")
+        research_keys = {
+            (need.place_id, need.day, field, need.source_url or "")
+            for need in (request.needs if request and not light_issues else [])
+            for field in need.fields
+        }
         fingerprint = json.dumps(
             {
                 "draft": draft_identity(state["candidate"]),
                 "queries": sorted({query_key(r["query"]) for r in results}, key=repr),
+                "research_keys": sorted(research_keys),
                 "facts": state.get("research_facts", []),
             },
             sort_keys=True,
@@ -1620,12 +1671,17 @@ async def run_planning_graph(
     async def research_information(state: PlanningState) -> dict:
         request = state["information_request"]
         if researcher is None:
-            return record({"outcome": "needs_information", "issues": information_issues(request)})
+            return record(
+                {
+                    "outcome": "needs_information",
+                    "issues": state["issues"] + information_issues(request),
+                }
+            )
         if settings.max_requests is not None and usage.requests >= settings.max_requests:
             return record(
                 {
                     "outcome": "incomplete",
-                    "issues": information_issues(request),
+                    "issues": state["issues"] + information_issues(request),
                     "error": "共享模型请求预算已用完，未启动额外研究；不代表需求无解。",
                 }
             )

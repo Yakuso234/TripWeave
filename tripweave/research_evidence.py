@@ -263,7 +263,10 @@ def validate_evidence(empty_facts, proposals, searches):
             )
             continue
         fact = matches[0]
+        scope = fact.date_scope
         if fact.status == "unknown":
+            if scope and scope.basis == "unconfirmed":
+                accepted[-1] = {**empty, "date_scope": scope.model_dump(mode="json")}
             reject(
                 "extraction",
                 fact.unknown_reason or "model_unknown_unspecified",
@@ -310,6 +313,20 @@ def validate_evidence(empty_facts, proposals, searches):
                 "paragraph_id_invalid",
                 "引用的段落编号不属于该来源的实际文字。",
                 actual=invalid_paragraphs,
+            )
+            continue
+        if scope is None:
+            reject("extraction", "date_scope_missing", "研究报告缺少原文规则适用的日期或常规条件。")
+            continue
+        if scope.basis == "unconfirmed" or (
+            scope.basis == "dated"
+            and not scope.start_date.isoformat() <= empty["date"] <= scope.end_date.isoformat()
+        ):
+            reject(
+                "evidence",
+                "date_not_applicable",
+                f"查询日期 {empty['date']} 的适用性未获证实。{scope.detail}",
+                date_scope=scope.model_dump(mode="json"),
             )
             continue
         item = fact.model_dump(mode="json", exclude={"unknown_reason", "unknown_detail"})

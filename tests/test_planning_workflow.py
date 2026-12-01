@@ -527,11 +527,15 @@ async def test_fact_return_allows_one_full_revision_then_restores_local_repairs(
     after["stops"][1]["start_time"] = "00:00"
     calls = []
     planners = []
+    events = []
 
     def provider(request):
         if request.url.host != "api.deepseek.com":
+            if "/direction/" in request.url.path:
+                events.append("route")
             return map_response(request)
         if request.url.path.endswith("/tools/search"):
+            events.append("web")
             return sources()
         body = json.loads(request.content)
         calls.append(body)
@@ -540,6 +544,7 @@ async def test_fact_return_allows_one_full_revision_then_restores_local_repairs(
         if "research_report" in tool_names(body):
             return completion("research_report", {"facts": [fact()]}, len(calls))
         planners.append(body)
+        events.append("planner")
         if len(planners) == 1:
             value = packet(first, needs=gap()["needs"])
         elif len(planners) == 2:
@@ -557,6 +562,20 @@ async def test_fact_return_allows_one_full_revision_then_restores_local_repairs(
     after_facts = json.loads(planners[1]["messages"][-1]["content"])
     assert after_facts["draft"] == first and "revision_days" not in after_facts
     assert after_facts["planning_facts"][0]["field"] == "opening_hours"
+    (conflict,) = after_facts["validation_issues"]
+    assert (
+        conflict["code"],
+        conflict["day"],
+        conflict["origin_id"],
+        conflict["destination_id"],
+    ) == (
+        "connection",
+        1,
+        "o",
+        "p0",
+    )
+    assert conflict["shortfall_minutes"] == 5
+    assert events == ["planner", "route", "route", "web", "planner", "planner"]
     next_revision = json.loads(planners[2]["messages"][-1]["content"])
     assert next_revision["revision_days"] == [2]
     assert next_revision["draft"]["stops"][0] == after["stops"][0]
@@ -765,6 +784,7 @@ async def test_reservation_channel_does_not_resolve_requirement_or_availability(
                             "field": "reservation_channel",
                             "status": "found",
                             "value": "官方小程序",
+                            "date_scope": {"basis": "recurring", "detail": "普通散客常规预约入口"},
                             "citations": [{"source_id": 1, "paragraph_ids": [1]}],
                         }
                     ]

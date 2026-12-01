@@ -6,6 +6,7 @@ can reject a draft, but they never prove that the user's trip is impossible.
 
 from collections import defaultdict
 from collections.abc import Mapping
+from datetime import date
 from typing import Annotated, Literal
 from unicodedata import normalize
 
@@ -97,6 +98,24 @@ class ResearchCitation(Contract):
     paragraph_ids: list[EvidenceNumber] = Field(min_length=1, max_length=4)
 
 
+class ResearchDateScope(Contract):
+    basis: Literal["dated", "recurring", "unconfirmed"]
+    detail: str = Field(
+        min_length=1, max_length=300, description="原文所述日期或常规适用条件及例外"
+    )
+    start_date: date | None = None
+    end_date: date | None = None
+
+    @model_validator(mode="after")
+    def check_range(self):
+        if self.basis == "dated":
+            if not self.start_date or not self.end_date or self.start_date > self.end_date:
+                raise ValueError("指定日期依据须填写有序的起止日期，单日两端相同")
+        elif self.start_date is not None or self.end_date is not None:
+            raise ValueError("具体起止日期仅用于 dated 依据")
+        return self
+
+
 class ResearchFact(Contract):
     place_id: PlaceId
     day: int = Field(ge=1, le=7)
@@ -104,6 +123,7 @@ class ResearchFact(Contract):
     status: Literal["found", "unknown"]
     value: str = Field(default="", max_length=600)
     citations: list[ResearchCitation] = Field(default_factory=list, max_length=3)
+    date_scope: ResearchDateScope | None = None
     windows: list[TimeWindow] = Field(default_factory=list, max_length=14)
     closed: bool | None = None
     last_admission: Clock | None = None
