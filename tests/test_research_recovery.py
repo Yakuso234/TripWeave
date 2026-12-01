@@ -1,4 +1,4 @@
-"""Evidence tolerance and bounded recovery, exclusively synthetic HTTP responses."""
+"""Numbered citations and bounded recovery, exclusively synthetic HTTP responses."""
 
 import json
 
@@ -6,41 +6,39 @@ import httpx2
 import pytest
 from draft_helpers import packet
 from pydantic_ai.usage import RunUsage
-from test_planning_research import QUOTE, completion, fact, final, need, run_research, sources
-from test_planning_workflow import gap, itinerary, map_response, requirements, tool_names
+from test_planning_research import (
+    QUOTE,
+    citation,
+    completion,
+    fact,
+    final,
+    need,
+    run_research,
+    sources,
+)
+from test_planning_workflow import (
+    gap,
+    itinerary,
+    map_response,
+    requirements,
+    search_plan_reply,
+    tool_names,
+)
 from test_real_planner import configured
 from test_research_planner_context import completion as planner_completion
 
 from tripweave.planning_contracts import ResearchFact
 from tripweave.planning_research import _unknown
 from tripweave.real_planner import run_plan
-from tripweave.research_evidence import match_quote, validate_evidence
+from tripweave.research_evidence import numbered_source, validate_evidence
 from tripweave.storage import Store
 
 
-@pytest.mark.parametrize(
-    "dates,accepted",
-    [
-        ("2026年11月1日至2026年11月30日", True),
-        ("2026-11-01—2026-11-30", True),
-        ("2026-11-01 ~ 2026-11-30", True),
-        ("2026年10月1日至2026年10月30日", False),
-        ("2026年11月1日、2026年11月30日", False),
-        ("2026年11月31日至2026年12月30日", False),
-    ],
-)
-def test_quote_date_range_contains_trip_date_without_accepting_unrelated_dates(dates, accepted):
-    quote = dates + "：开放时间09:00–17:00。"
-    facts, diagnostics = evidence([fact(quote=quote)], excerpt=quote)
-    assert (facts[0]["status"] == "found") == accepted
-    assert (
-        not any(d["code"] == "explicit_date_mismatch" for d in diagnostics)
-        if accepted
-        else any(d["code"] == "explicit_date_mismatch" for d in diagnostics)
-    )
-
-
 def evidence(proposals, *, excerpt=QUOTE, extra_sources=()):
+    sources = [
+        {"id": 1, "url": "https://museum.example/visit", "title": "参观说明", "excerpt": excerpt},
+        *extra_sources,
+    ]
     return validate_evidence(
         [_unknown("p0", 1, "opening_hours", requirements())],
         [ResearchFact.model_validate(p) for p in proposals],
@@ -48,69 +46,62 @@ def evidence(proposals, *, excerpt=QUOTE, extra_sources=()):
             ("p0", 1): {
                 "error": None,
                 "queried_at": "2026-11-15T00:00:00Z",
-                "sources": [
-                    {
-                        "id": 1,
-                        "url": "https://museum.example/visit",
-                        "title": "参观说明",
-                        "excerpt": excerpt,
-                    },
-                    *extra_sources,
-                ],
+                "sources": [numbered_source(source) for source in sources],
             }
         },
     )
 
 
-def test_whitespace_matching_preserves_actual_source_wording():
-    excerpt = QUOTE.replace("开放时间", "开放\n 时间 ").replace("，", "，\n")
-    facts, diagnostics = evidence([fact()], excerpt=excerpt)
+def test_citations_copy_selected_paragraphs_with_original_punctuation():
+    paragraphs = ["普通散客，适用于11月21日。", "团队票种另行通知。", QUOTE]
+    facts, diagnostics = evidence(
+        [fact(citations=[citation(paragraph_ids=(1, 3))])], excerpt="\n\n".join(paragraphs)
+    )
     assert not diagnostics
-    assert facts[0]["quote"] == excerpt
-    assert facts[0]["citation_match"] == "whitespace"
+    assert facts[0]["quote"] == paragraphs[0] + "\n\n" + paragraphs[2]
+    assert facts[0]["citations"][0]["paragraphs"] == [
+        {"id": 1, "text": paragraphs[0]},
+        {"id": 3, "text": paragraphs[2]},
+    ]
     assert facts[0]["windows"][0]["start_time"] == "09:00"
 
 
-@pytest.mark.parametrize(
-    "quote",
-    [QUOTE.replace("17:00", "18:00"), QUOTE.replace("开放", "不开放"), QUOTE.replace("，", "。")],
-)
-def test_tolerance_does_not_accept_changed_numbers_negation_or_punctuation(quote):
-    facts, diagnostics = evidence([fact(quote=quote)])
-    assert facts[0]["status"] == "unknown"
-    assert diagnostics[0]["code"] == "quote_not_in_source"
-
-
-def test_extra_incorrect_references_do_not_discard_a_supported_fact():
+def test_citations_keep_the_source_for_each_selected_paragraph():
     extra = {
         "id": 2,
         "url": "https://museum.example/other",
-        "title": "展品介绍",
-        "excerpt": "只有展品介绍。",
+        "title": "票种说明",
+        "excerpt": "当天时段适用于普通散客。",
     }
-    facts, diagnostics = evidence([fact(source_ids=[1, 2, 3])], extra_sources=[extra])
-    assert facts[0]["status"] == "found" and facts[0]["windows"]
-    assert facts[0]["sources"] == [{"title": "参观说明", "url": "https://museum.example/visit"}]
-    assert {d["code"] for d in diagnostics} == {
-        "extra_source_id_ignored",
-        "unsupported_reference_ignored",
-    }
-    assert all(d["severity"] == "warning" for d in diagnostics)
+    facts, diagnostics = evidence(
+        [fact(citations=[citation(), citation(2)])], extra_sources=[extra]
+    )
+    assert not diagnostics
+    assert facts[0]["sources"] == [
+        {"title": "参观说明", "url": "https://museum.example/visit"},
+        {"title": "票种说明", "url": "https://museum.example/other"},
+    ]
+    assert facts[0]["quote"] == QUOTE + "\n\n" + extra["excerpt"]
+    assert [entry["source_id"] for entry in facts[0]["citations"]] == [1, 2]
 
 
-def test_concatenating_separate_passages_is_not_whitespace_tolerance():
-    assert match_quote("开放09:00至17:00。", "开放09:00，有其他重要说明，至17:00。") is None
+@pytest.mark.parametrize(
+    "invalid,code",
+    [(citation(2), "source_id_invalid"), (citation(paragraph_ids=(1, 2)), "paragraph_id_invalid")],
+)
+def test_partially_broken_citations_reject_the_field_without_partial_claim(invalid, code):
+    facts, diagnostics = evidence([fact(citations=[citation(), invalid])])
+    assert facts[0]["status"] == "unknown"
+    assert not facts[0].get("citations")
+    assert [item["code"] for item in diagnostics] == [code]
 
 
 @pytest.mark.parametrize(
     "changes,code",
     [
-        ({"source_ids": [3]}, "source_id_invalid"),
+        ({"citations": [citation(3)]}, "source_id_invalid"),
         ({"windows": []}, "opening_structure_missing"),
-        (
-            {"windows": [{"day": 1, "start_time": "10:00", "end_time": "17:00"}]},
-            "opening_time_not_in_quote",
-        ),
+        ({"citations": [citation(paragraph_ids=(3,))]}, "paragraph_id_invalid"),
     ],
 )
 def test_diagnostics_locate_field_and_actual_rejection(changes, code):
@@ -151,13 +142,22 @@ async def test_reextract_only_bad_field_without_researching_or_replacing_accepte
             return completion([("search_place_information", {"place_id": "p0", "day": 1})])
         if len(calls) == 2:
             return final(
-                body, [fact(), fact(field="last_admission", windows=[], last_admission="18:00")]
+                body,
+                [
+                    fact(),
+                    fact(
+                        field="last_admission",
+                        windows=[],
+                        last_admission="16:00",
+                        citations=[citation(paragraph_ids=(2,))],
+                    ),
+                ],
             )
         prompt = json.loads(body["messages"][-1]["content"])
         assert snapshots[0]["facts"][0]["status"] == "found"
-        assert snapshots[0]["diagnostics"][0]["code"] == "admission_time_not_in_quote"
+        assert snapshots[0]["diagnostics"][0]["code"] == "paragraph_id_invalid"
         assert [f["field"] for f in prompt["recovery_tasks"]] == ["last_admission"]
-        assert prompt["validation_feedback"][0]["code"] == "admission_time_not_in_quote"
+        assert prompt["validation_feedback"][0]["code"] == "paragraph_id_invalid"
         return final(
             body,
             [
@@ -204,7 +204,7 @@ async def test_empty_search_uses_changed_query_once_and_recovers_from_new_source
 
 
 @pytest.mark.parametrize(
-    "place_id, source_id, fetch_status, rejected_fact",
+    "place_id, source_id, fetch_status, different_date",
     [
         ("p0", 1, 200, False),
         ("p0", 1, 404, False),
@@ -213,12 +213,12 @@ async def test_empty_search_uses_changed_query_once_and_recovers_from_new_source
     ],
 )
 async def test_prefetched_research_uses_only_in_scope_followups(
-    place_id, source_id, fetch_status, rejected_fact
+    place_id, source_id, fetch_status, different_date
 ):
     source_url = "https://museum.example/visit"
     missing_excerpt = (
         "2026-11-20开放时间09:00至17:00。"
-        if rejected_fact
+        if different_date
         else "本页列出参观说明，摘要没有完整营业时间。"
     )
     question = "请确认这家景点在当天的开放窗口。"
@@ -237,20 +237,22 @@ async def test_prefetched_research_uses_only_in_scope_followups(
             assert fetch_status is not None
             return httpx2.Response(fetch_status, json={"title": "参观说明", "content": QUOTE})
         context = json.loads(body["messages"][-1]["content"])
+        if "research_search_plan" in tool_names(body):
+            return search_plan_reply(body)
         if "research_report" in tool_names(body):
             if "tasks" in context:
-                proposal = (
-                    fact(quote=missing_excerpt)
-                    if rejected_fact
-                    else {
-                        "place_id": "p0",
-                        "day": 1,
-                        "field": "opening_hours",
-                        "status": "unknown",
-                        "unknown_reason": "excerpt_insufficient",
-                        "unknown_detail": "摘要未给完整开放窗口。",
-                    }
-                )
+                proposal = {
+                    "place_id": "p0",
+                    "day": 1,
+                    "field": "opening_hours",
+                    "status": "unknown",
+                    "unknown_reason": "date_not_applicable"
+                    if different_date
+                    else "excerpt_insufficient",
+                    "unknown_detail": "摘要仅覆盖前一天。"
+                    if different_date
+                    else "摘要未给完整开放窗口。",
+                }
                 return completion(
                     [
                         (
@@ -270,8 +272,9 @@ async def test_prefetched_research_uses_only_in_scope_followups(
                     ]
                 )
             evidence = context["recovery_tasks"][0]["sources"][0]
-            assert evidence["url"] == source_url and QUOTE in evidence["excerpt"]
-            return final(body, [fact(source_ids=[evidence["id"]])])
+            assert evidence["url"] == source_url
+            assert evidence["paragraphs"] == [{"id": 1, "text": QUOTE}]
+            return final(body, [fact(citations=[citation(evidence["id"])])])
         if "review_report" in tool_names(body):
             return planner_completion(
                 "review_report", {"summary": "合成通过", "suggestions": []}, 1
@@ -287,6 +290,7 @@ async def test_prefetched_research_uses_only_in_scope_followups(
     )
     assert result["outcome"] == "ready", result
     assert searches[0]["ori_question"] == question
+    assert searches[0]["query"] == "接口景点0 开放时间"
     assert fetches == ([{"url": source_url}] if fetch_status is not None else [])
     assert len(searches) == result["research_search_calls"] == (1 if fetch_status == 200 else 2)
     assert result["research_fetch_calls"] == len(fetches)
@@ -298,15 +302,14 @@ async def test_prefetched_research_uses_only_in_scope_followups(
     if fetch_status != 200:
         query = searches[1]["query"]
         assert searches[1]["ori_question"] == question
-        assert "上海" in query and "接口景点0" in query
         if place_id == "p0":
-            assert authored_query in query and not query.startswith("2026-11-21")
+            assert query == authored_query
         else:
-            assert "参观须知" in query and authored_query not in query
+            assert query == "接口景点0 开放时间 参观说明"
     assert result["research_facts"][0]["quote"] == QUOTE
-    if rejected_fact:
+    if different_date:
         assert any(
-            d["code"] == "explicit_date_mismatch" and d["resolved"]
+            d["code"] == "date_not_applicable" and d["origin"] == "model" and d["resolved"]
             for d in result["research_diagnostics"]
         )
 
@@ -321,9 +324,7 @@ async def test_bad_extraction_with_insufficient_budget_is_incomplete_and_keeps_g
         calls.append(body)
         if len(calls) == 1:
             return completion([("search_place_information", {"place_id": "p0", "day": 1})])
-        return final(
-            body, [fact(), fact(field="last_admission", windows=[], last_admission="18:00")]
-        )
+        return final(body, [fact(), fact(field="last_admission", windows=[])])
 
     result, usage, _ = await run_research(
         provider, [need(fields=["opening_hours", "last_admission"])], usage=RunUsage(requests=3)
@@ -378,6 +379,8 @@ async def test_recovery_prioritizes_required_stop_in_bounded_batch():
             return sources() if len(searches) > 5 else httpx2.Response(200, json={"results": []})
         body = json.loads(request.content)
         context = json.loads(body["messages"][-1]["content"])
+        if "research_search_plan" in tool_names(body):
+            return search_plan_reply(body)
         if "research_report" in tool_names(body):
             if "tasks" in context:
                 return final(body, [])
@@ -446,6 +449,8 @@ async def test_unknown_returns_to_planner_and_cannot_be_hidden_for_required_plac
         body = json.loads(request.content)
         calls.append(body)
         names = tool_names(body)
+        if "research_search_plan" in names:
+            return search_plan_reply(body, len(calls))
         if "review_report" in names:
             return planner_completion(
                 "review_report", {"summary": "合成复核通过。", "suggestions": []}, len(calls)
@@ -463,7 +468,7 @@ async def test_unknown_returns_to_planner_and_cannot_be_hidden_for_required_plac
         plan = itinerary()
         if not required:
             plan["stops"][0]["place_id"] = "p1"
-        queries = None if not required and len(calls) == 3 else []
+        queries = None if not required and len(calls) == 4 else []
         return planner_completion("draft_proposal", packet(plan, queries=queries), len(calls))
 
     req = requirements(selected_attractions=[{"id": "p0", "name": "接口景点0"}] if required else [])

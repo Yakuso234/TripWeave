@@ -252,8 +252,7 @@ def fact(**changes):
         "field": "opening_hours",
         "status": "found",
         "value": "Reported opening: 10:00–12:00",
-        "quote": "10:00–12:00",
-        "source_ids": [1],
+        "citations": [{"source_id": 1, "paragraph_ids": [1]}],
     }
     return ResearchFact.model_validate(values | changes)
 
@@ -261,9 +260,14 @@ def fact(**changes):
 @pytest.mark.parametrize(
     "changes",
     [
-        {"quote": ""},
-        {"source_ids": []},
-        {"source_ids": [0]},
+        {"value": ""},
+        {"citations": []},
+        {"citations": [{"source_id": 0, "paragraph_ids": [1]}]},
+        {"citations": [{"source_id": 1, "paragraph_ids": []}]},
+        {"citations": [{"source_id": 1, "paragraph_ids": [0]}]},
+        {"citations": [{"source_id": 1, "paragraph_ids": ["1"]}]},
+        {"quote": "10:00–12:00"},
+        {"source_ids": [1]},
         {"windows": [window(2).model_dump()]},
         {"closed": True, "windows": [window().model_dump()]},
         {"field": "reservation_rules", "closed": False},
@@ -282,6 +286,10 @@ def test_unknown_research_remains_unknown_without_inferred_values():
     assert unknown.closed is None and unknown.last_admission is None
     with pytest.raises(ValidationError, match="未知事实"):
         ResearchFact(**(unknown.model_dump() | {"closed": False}))
+    with pytest.raises(ValidationError, match="未知事实"):
+        ResearchFact(
+            **(unknown.model_dump() | {"citations": [{"source_id": 1, "paragraph_ids": [1]}]})
+        )
     assert ResearchReport(facts=[unknown]).facts[0].status == "unknown"
 
 
@@ -298,7 +306,13 @@ def test_prose_and_unknown_facts_do_not_become_program_opening_windows():
 
 def test_reported_windows_check_complete_stay_with_original_source_refs():
     reported = fact(windows=[window().model_dump()]).model_dump()
-    reported.update(sources=[{"url": "https://venue.example/hours"}], queried_at="fixture-time")
+    source = {"title": "Opening hours", "url": "https://venue.example/hours"}
+    reported.update(
+        sources=[source],
+        citations=[{"source_id": 1, **source, "paragraphs": [{"id": 1, "text": "10:00–12:00"}]}],
+        quote="10:00–12:00",
+        queried_at="fixture-time",
+    )
     plan = output(stop(kind="meal"), stop(start="11:00", end="12:01"))
     before = deepcopy(reported)
     issues = validate_research_facts(plan, [reported])
@@ -306,7 +320,8 @@ def test_reported_windows_check_complete_stay_with_original_source_refs():
     issue = issues[0]
     assert issue["category"] == "draft_error" and issue["evidence_status"] == "web_reported"
     assert issue["code"] == "reported_opening_window" and issue["stop_number"] == 2
-    assert issue["source_ids"] == [1] and issue["sources"] == reported["sources"]
+    assert issue["citations"] == reported["citations"] and issue["sources"] == reported["sources"]
+    assert issue["quote"] == reported["quote"]
     assert issue["queried_at"] == "fixture-time"
     assert reported == before
     assert validate_research_facts(output(stop(end="12:00")), [reported]) == []

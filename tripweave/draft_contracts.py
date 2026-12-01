@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError, model_valid
 
 from .domain import Itinerary, Requirements, Stop
 from .maps import transport_allowed
-from .planning_contracts import Contract, PlaceId, PlanningNeed
+from .planning_contracts import Contract, PlaceId, PlanningNeed, ResearchField
 
 Reason = Annotated[str, Field(min_length=1, max_length=300)]
 
@@ -47,9 +47,17 @@ QueryRequest = Annotated[RouteQuery | RestaurantQuery | PlaceQuery, Field(discri
 QUERY_ADAPTER = TypeAdapter(QueryRequest)
 
 
+class ResearchRejection(Contract):
+    place_id: PlaceId
+    day: int = Field(ge=1, le=7)
+    field: ResearchField
+    reason: Reason
+
+
 class EvidenceRequests(Contract):
     query_requests: list[QueryRequest] = Field(max_length=24)
     information_needs: list[PlanningNeed] = Field(max_length=5)
+    research_rejections: list[ResearchRejection] = Field(default_factory=list, max_length=15)
     assumptions: list[Annotated[str, Field(min_length=1, max_length=300)]] = Field(max_length=10)
 
 

@@ -15,6 +15,7 @@ class Settings(BaseSettings):
         populate_by_name=True,
         env_parse_none_str="null",
     )
+    require_accounts: bool = Field(default=True, validation_alias="TRIPWEAVE_REQUIRE_ACCOUNTS")
     api_key: SecretStr | None = Field(
         default=None, validation_alias=AliasChoices("DEEPSEEK_API_KEY", "LLM_API_KEY")
     )

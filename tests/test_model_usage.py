@@ -7,7 +7,7 @@ import httpx2
 import pytest
 from draft_helpers import packet
 from fastapi.testclient import TestClient
-from test_planning_research import fact, sources
+from test_planning_research import fact, search_plan_args, sources
 from test_planning_research import final as research_final
 from test_planning_workflow import gap, itinerary, map_response, requirements, tool_names
 from test_real_planner import configured
@@ -72,11 +72,12 @@ async def test_role_requests_tokens_and_limits_match_supplier_without_double_cou
             return sources()
         body = json.loads(request.content)
         bodies.append(body)
+        names = tool_names(body)
         role = (
             "reviewer"
-            if "review_report" in tool_names(body)
+            if "review_report" in names
             else "research"
-            if "research_report" in tool_names(body)
+            if names in ({"research_search_plan"}, {"research_report"})
             else "planner"
         )
         roles[role] += 1
@@ -89,8 +90,10 @@ async def test_role_requests_tokens_and_limits_match_supplier_without_double_cou
                 if roles[role] == 1
                 else completion("draft_proposal", packet(itinerary(), queries=[]), n)
             )
+        elif names == {"research_search_plan"}:
+            reply = completion("research_search_plan", search_plan_args(body), n)
         else:
-            assert tool_names(body) == {"research_report"}
+            assert names == {"research_report"}
             reply = research_final(body, [fact()])
         data = reply.json()
         data["usage"] = {
@@ -111,18 +114,18 @@ async def test_role_requests_tokens_and_limits_match_supplier_without_double_cou
         requirements(), "deepseek", settings, transport=httpx2.MockTransport(provider)
     )
     assert result["outcome"] == "ready", result
-    assert result["usage"] == {"requests": 4, "input_tokens": 1000, "output_tokens": 100}
+    assert result["usage"] == {"requests": 5, "input_tokens": 1500, "output_tokens": 150}
     observation = result["usage_observation"]
-    assert observation["model_http_attempts"] == 4 and observation["usage_complete"]
+    assert observation["model_http_attempts"] == 5 and observation["usage_complete"]
     rows = observation["model_calls"]
-    assert [r["role"] for r in rows] == ["planner", "research", "planner", "reviewer"]
-    assert [r["input_tokens"] for r in rows] == [100, 200, 300, 400]
-    assert [r["max_output_tokens"] for r in rows] == [7000, 5000, 7000, 6000]
-    assert [body["max_tokens"] for body in bodies] == [7000, 5000, 7000, 6000]
+    assert [r["role"] for r in rows] == ["planner", "research", "research", "planner", "reviewer"]
+    assert [r["input_tokens"] for r in rows] == [100, 200, 300, 400, 500]
+    assert [r["max_output_tokens"] for r in rows] == [7000, 5000, 5000, 7000, 6000]
+    assert [body["max_tokens"] for body in bodies] == [7000, 5000, 5000, 7000, 6000]
     assert all("max_completion_tokens" not in body for body in bodies)
     assert all(r["output_limit_parameter"] == "max_tokens" for r in rows)
     assert all(r["reasoning_tokens"] == 3 and r["cache_read_tokens"] == 20 for r in rows)
-    assert [r["cache_miss_tokens"] for r in rows] == [80, 180, 280, 380]
+    assert [r["cache_miss_tokens"] for r in rows] == [80, 180, 280, 380, 480]
     assert all(r["finish_reason"] == "tool_calls" and r["elapsed_ms"] >= 0 for r in rows)
     assert "PRIVATE-REASONING" not in json.dumps(observation)
     assert all(

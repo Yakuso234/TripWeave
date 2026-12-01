@@ -58,7 +58,7 @@ from .planning_review import (
     validate_response,
 )
 from .query_executor import MAX_BATCH_QUERIES, QueryExecutor, query_key
-from .research_evidence import FIELD_NAMES, usable_research_fact
+from .research_evidence import FIELD_NAMES, diagnostic, usable_research_fact
 from .route_evidence import hotel_comparisons, hotel_shortlist, planned_legs, route_table
 from .settings import Settings
 
@@ -815,6 +815,11 @@ class PlanningState(TypedDict, total=False):
 def model_context(value):
     """Project shared input without images, raw web text or duplicated research."""
     if isinstance(value, dict):
+        duplicates = (
+            {"quote", "sources"}
+            if value.get("evidence_status") and value.get("citations")
+            else set()
+        )
         return {
             key: model_context(item)
             for key, item in value.items()
@@ -826,7 +831,9 @@ def model_context(value):
                 "research_evidence",
                 "research_history",
                 "research_feedback",
+                "research_sources",
             }
+            and key not in duplicates
         }
     if isinstance(value, list):
         return [model_context(item) for item in value]
@@ -982,6 +989,7 @@ async def run_planning_graph(
     compared_hotel_anchors = set()
     delivered_meal_decisions = set()
     research_attempts = dict(continuation.search_attempts) if continuation else {}
+    reused_sources = set()
     informed_limits = {fact_key(item): item for item in continuation.limits} if continuation else {}
     supplied_keys = (
         {
@@ -996,6 +1004,21 @@ async def run_planning_graph(
     def limit_for(key):
         return (
             "user_fact_supplied" if key in supplied_keys else research_limit(key, research_attempts)
+        )
+
+    def research_sources():
+        return list(
+            {
+                (snapshot["place_id"], snapshot["day"], source["url"]): {
+                    "place_id": snapshot["place_id"],
+                    "day": snapshot["day"],
+                    "date": snapshot["date"],
+                    "title": source["title"],
+                    "url": source["url"],
+                }
+                for snapshot in progress.get("research_sources", [])
+                for source in snapshot["sources"]
+            }.values()
         )
 
     def draft_identity(draft):
@@ -1032,6 +1055,7 @@ async def run_planning_graph(
                         for q in state.get("query_requests", [])
                     ],
                     "issues": state.get("issues", []),
+                    "research_sources": progress.get("research_sources", []),
                     "pending_information": state.get("information_request").model_dump(mode="json")
                     if state.get("information_request")
                     else None,
@@ -1059,6 +1083,11 @@ async def run_planning_graph(
             "research_facts": [],
             "research_diagnostics": [],
             "research_requests": [],
+            "research_sources": (
+                continuation.research_sources
+                if continuation
+                else (previous_plan or {}).get("research_sources", [])
+            ),
             "research_search_calls": 0,
             "facts_updated": False,
             "review": {"version": 1, "status": "pending"},
@@ -1149,10 +1178,11 @@ async def run_planning_graph(
             "previous_plan": model_context(previous_plan) if phase == "first_draft" else None,
             "draft": state["candidate"].model_dump(mode="json") if state.get("candidate") else None,
             "evidence_results": state.get("evidence_results", []),
-            "planning_facts": data.get("planning_facts", []),
+            "planning_facts": model_context(data.get("planning_facts", [])),
+            "available_research_sources": research_sources(),
             "research_feedback": state.get("research_diagnostics", []),
             "research_limits": state.get("research_limits", []),
-            "validation_issues": state.get("issues", []),
+            "validation_issues": model_context(state.get("issues", [])),
             "instruction": "按本轮输出合同提交行程、结构化查询清单、关键补查需求和暂定假设。"
             "仅根据已提供证据修订；普通工具不可直接调用。查询用明确起点/终点/交通方式，"
             "资料问题关联具体用户要求。纯介绍性未知放assumptions。"
@@ -1303,6 +1333,55 @@ async def run_planning_graph(
                         }
                     ],
                 )
+        if output.research_rejections:
+            latest = {fact_key(fact): fact for fact in data.get("planning_facts", [])}
+            rejected, diagnostics = [], []
+            for rejection in output.research_rejections:
+                key = rejection.place_id, rejection.day, rejection.field
+                fact = latest.get(key)
+                if not (
+                    fact
+                    and fact.get("evidence_status") == "web_reported"
+                    and usable_research_fact(fact)
+                ):
+                    continue
+                unknown = {
+                    **fact,
+                    "status": "unknown",
+                    "evidence_status": "unknown",
+                    "value": "",
+                    "quote": "",
+                    "source_ids": [],
+                    "sources": [],
+                    "citations": [],
+                    "queried_at": None,
+                    "windows": [],
+                    "closed": None,
+                    "last_admission": None,
+                    "reservation_required": None,
+                }
+                latest[key] = unknown
+                rejected.append(unknown)
+                diagnostics.append(
+                    diagnostic(
+                        fact, "planning", "planner_rejected", rejection.reason, origin="model"
+                    )
+                )
+                if key in informed_limits:
+                    informed_limits[key] = {**informed_limits[key], "fact_available": False}
+            if rejected:
+                rejected_keys = {fact_key(fact) for fact in rejected}
+                update["issues"] = [
+                    issue
+                    for issue in update["issues"]
+                    if issue.get("evidence_status") != "web_reported"
+                    or (issue.get("place_id"), issue.get("day"), issue.get("field"))
+                    not in rejected_keys
+                ]
+                data["planning_facts"] = list(latest.values())
+                update["research_facts"] = state["research_facts"] + rejected
+                update["research_diagnostics"] = state.get("research_diagnostics", []) + diagnostics
+                update["research_limits"] = list(informed_limits.values())
         record(update)
         await save_draft({**state, **update}, phase)
         return update
@@ -1557,9 +1636,25 @@ async def run_planning_graph(
             item = need.model_dump(mode="json")
             key = (need.place_id, need.day)
             requested_keys.extend((*key, field) for field in need.fields)
-            fields = [field for field in need.fields if not limit_for((*key, field))]
+            wanted = (*key, need.source_url)
+            reuse = (
+                need.source_url
+                and wanted not in reused_sources
+                and any(
+                    (item["place_id"], item["day"], item["url"]) == wanted
+                    for item in research_sources()
+                )
+            )
+            fields = [
+                field
+                for field in need.fields
+                if not limit_for((*key, field))
+                or (reuse and limit_for((*key, field)) == "search_limit_reached")
+            ]
             if fields:
-                updates = {"fields": fields}
+                updates = {"fields": fields, "source_url": need.source_url if reuse else None}
+                if reuse:
+                    reused_sources.add(wanted)
                 if fields != need.fields:
                     updates["question"] = "确认" + "、".join(FIELD_NAMES[field] for field in fields)
                 eligible.append(need.model_copy(update=updates))
@@ -1657,7 +1752,7 @@ async def run_planning_graph(
             outcome = "incomplete"
             can_return = False
             report["error"] = "资料处理后模型轮次已耗尽，已保留草稿、事实与缺口。"
-        return record(
+        update = record(
             {
                 "research_rounds": rounds,
                 "research_search_calls": state["research_search_calls"]
@@ -1674,6 +1769,8 @@ async def run_planning_graph(
                 "error": report.get("error"),
             }
         )
+        await save_draft({**state, **update}, state["planning_phase"])
+        return update
 
     async def check_candidate(state: PlanningState) -> dict:
         signature = state["candidate"].model_dump_json()
@@ -1747,7 +1844,7 @@ async def run_planning_graph(
                 )
             ],
             "draft": state["candidate"].model_dump(mode="json"),
-            "program_issues": state["issues"],
+            "program_issues": model_context(state["issues"]),
             "preference_deviations": preference_deviations(req, state["candidate"], data, maps),
             "ticket_status": ticket_status(state["candidate"]),
             # Only the cited original positions reach final independent review.
@@ -2079,6 +2176,7 @@ async def run_plan(
                         )
 
                         async def research(needs, search_attempts):
+                            archived = progress.get("research_sources", [])
                             with recorder.role("research"), recorder.stage("research"):
                                 return await research_missing_information(
                                     model,
@@ -2093,6 +2191,10 @@ async def run_plan(
                                     prior_facts=data.get("research_history", []),
                                     prior_diagnostics=data.get("research_feedback", []),
                                     search_attempts=search_attempts,
+                                    archive=archived,
+                                    on_sources=lambda sources: progress.update(
+                                        {"research_sources": archived + sources}
+                                    ),
                                     on_progress=lambda facts, diagnostics: progress.update(
                                         {
                                             "research_facts": data.get("research_history", [])
@@ -2203,6 +2305,7 @@ async def run_plan(
             if result is None and progress.get("candidate")
             else None,
             "research_facts": progress.get("research_facts", []),
+            "research_sources": progress.get("research_sources", []),
             "planning_protocol": "draft_first",
             "query_log": progress.get("query_log", []),
             **(

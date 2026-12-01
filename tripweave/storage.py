@@ -7,7 +7,7 @@ No model or map call belongs inside these transactions.
 
 import json
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -31,6 +31,14 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.pool import StaticPool
 
+from .accounts import (
+    SESSION_SECONDS,
+    account_id,
+    password_matches,
+    password_record,
+    session_digest,
+    session_token,
+)
 from .evidence import freeze_evidence, load_evidence, rebind_evidence
 
 
@@ -51,6 +59,27 @@ travel_preferences = Table(
 LOCAL_PROFILE_ID = "local"
 trips = Table(
     "trips", metadata, Column("id", Text, primary_key=True), Column("body", Text, nullable=False)
+)
+accounts = Table(
+    "accounts",
+    metadata,
+    Column("id", String(20), primary_key=True),
+    Column("username", String(48), nullable=False, unique=True),
+    Column("salt", String(32), nullable=False),
+    Column("password_digest", String(128), nullable=False),
+)
+account_sessions = Table(
+    "account_sessions",
+    metadata,
+    Column("digest", String(64), primary_key=True),
+    Column("account_id", String(20), ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False),
+    Column("expires_at", String(40), nullable=False),
+)
+trip_owners = Table(
+    "trip_owners",
+    metadata,
+    Column("trip_id", Text, ForeignKey("trips.id", ondelete="CASCADE"), primary_key=True),
+    Column("account_id", String(20), ForeignKey("accounts.id"), nullable=False, index=True),
 )
 attraction_drafts = Table(
     "attraction_drafts",
@@ -156,20 +185,114 @@ class Store:
     def dispose(self) -> None:
         self.engine.dispose()
 
-    def get_preferences(self) -> dict:
+    def register(self, username: str, password: str) -> dict:
+        account = {"id": account_id(), "username": username}
+        salt, digest = password_record(password)
+        with self._transaction() as connection:
+            try:
+                connection.execute(
+                    accounts.insert().values(**account, salt=salt, password_digest=digest)
+                )
+            except IntegrityError:
+                raise StoreError(409, "用户名已存在") from None
+        return account
+
+    def authenticate(self, username: str, password: str) -> dict:
+        with self._transaction() as connection:
+            row = (
+                connection.execute(select(accounts).where(accounts.c.username == username))
+                .mappings()
+                .one_or_none()
+            )
+        salt = row["salt"] if row else "0" * 32
+        digest = row["password_digest"] if row else "0" * 128
+        if not password_matches(password, salt, digest) or row is None:
+            raise StoreError(401, "用户名或密码有误")
+        return {"id": row["id"], "username": row["username"]}
+
+    def create_session(self, owner: str) -> str:
+        token = session_token()
+        expiration = datetime.now(UTC) + timedelta(seconds=SESSION_SECONDS)
+        with self._transaction() as connection:
+            connection.execute(
+                account_sessions.delete().where(account_sessions.c.expires_at <= now())
+            )
+            connection.execute(
+                account_sessions.insert().values(
+                    digest=session_digest(token),
+                    account_id=owner,
+                    expires_at=expiration.isoformat(),
+                )
+            )
+        return token
+
+    def read_session(self, token: str) -> dict | None:
+        if len(token) != 43:
+            return None
+        with self._transaction() as connection:
+            row = (
+                connection.execute(
+                    select(accounts.c.id, accounts.c.username)
+                    .join(account_sessions, accounts.c.id == account_sessions.c.account_id)
+                    .where(
+                        account_sessions.c.digest == session_digest(token),
+                        account_sessions.c.expires_at > now(),
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+        return dict(row) if row else None
+
+    def delete_session(self, token: str) -> None:
+        with self._transaction() as connection:
+            connection.execute(
+                account_sessions.delete().where(account_sessions.c.digest == session_digest(token))
+            )
+
+    def check_trip_owner(self, trip_id: str, owner: str | None) -> None:
+        with self._transaction() as connection:
+            exists = connection.execute(
+                select(trips.c.id)
+                .outerjoin(trip_owners)
+                .where(trips.c.id == trip_id, trip_owners.c.account_id == owner)
+            ).scalar_one_or_none()
+        if exists is None:
+            raise StoreError(404, "行程不存在")
+
+    def adopt_local_trips(self, owner: str) -> int:
+        """Explicit local operator migration. This method has no HTTP entry point."""
+        with self._transaction() as connection:
+            trip_ids = (
+                connection.execute(
+                    select(trips.c.id).outerjoin(trip_owners).where(trip_owners.c.trip_id.is_(None))
+                )
+                .scalars()
+                .all()
+            )
+            if trip_ids:
+                connection.execute(
+                    trip_owners.insert(),
+                    [{"trip_id": trip_id, "account_id": owner} for trip_id in trip_ids],
+                )
+        return len(trip_ids)
+
+    def get_preferences(self, profile_id: str = LOCAL_PROFILE_ID) -> dict:
         with self._transaction() as connection:
             row = (
                 connection.execute(
                     select(
                         travel_preferences.c.revision, travel_preferences.c.body.label("values")
-                    ).where(travel_preferences.c.id == LOCAL_PROFILE_ID)
+                    ).where(travel_preferences.c.id == profile_id)
                 )
                 .mappings()
                 .one_or_none()
             )
         return dict(row) if row else {"revision": 0, "values": {}}
 
-    def save_preferences(self, values: dict, expected_revision: int) -> dict:
+    def save_preferences(
+        self, values: dict, expected_revision: int, profile_id: str = LOCAL_PROFILE_ID
+    ) -> dict:
         revision = expected_revision + 1
         conflict = "长期偏好已被其他操作更新，请重新读取后再保存。"
         with self._transaction() as connection:
@@ -177,7 +300,7 @@ class Store:
                 try:
                     connection.execute(
                         travel_preferences.insert().values(
-                            id=LOCAL_PROFILE_ID, revision=revision, body=values
+                            id=profile_id, revision=revision, body=values
                         )
                     )
                 except IntegrityError:
@@ -186,7 +309,7 @@ class Store:
                 changed = connection.execute(
                     update(travel_preferences)
                     .where(
-                        travel_preferences.c.id == LOCAL_PROFILE_ID,
+                        travel_preferences.c.id == profile_id,
                         travel_preferences.c.revision == expected_revision,
                     )
                     .values(revision=revision, body=values)
@@ -236,7 +359,7 @@ class Store:
         if result.rowcount != 1:
             raise StoreError(409, "行程已被其他操作更新，请刷新后重试")
 
-    def create_trip(self, requirements: dict) -> dict:
+    def create_trip(self, requirements: dict, owner: str | None = None) -> dict:
         timestamp = now()
         trip = {
             "id": uuid4().hex,
@@ -249,6 +372,10 @@ class Store:
         }
         with self._transaction() as connection:
             connection.execute(trips.insert().values(id=trip["id"], body=encode(trip)))
+            if owner is not None:
+                connection.execute(
+                    trip_owners.insert().values(trip_id=trip["id"], account_id=owner)
+                )
             self._event(
                 connection,
                 trip["id"],
@@ -428,7 +555,7 @@ class Store:
         with self._transaction() as connection:
             return self._read(connection, trip_id)[1]
 
-    def list_trips(self) -> list[dict]:
+    def list_trips(self, owner: str | None = None) -> list[dict]:
         latest = (
             select(trip_events.c.trip_id, func.max(trip_events.c.created_at).label("last_change"))
             .group_by(trip_events.c.trip_id)
@@ -436,7 +563,9 @@ class Store:
         )
         query = (
             select(trips.c.body)
+            .outerjoin(trip_owners)
             .outerjoin(latest, trips.c.id == latest.c.trip_id)
+            .where(trip_owners.c.account_id == owner)
             .order_by(latest.c.last_change.desc().nulls_last(), trips.c.id.desc())
             .limit(20)
         )
@@ -577,6 +706,7 @@ class Store:
             "assumptions",
             "query_log",
             "route_table",
+            "research_sources",
             "issues",
             "places",
             "phase",
@@ -616,6 +746,7 @@ class Store:
                 for key in (
                     "query_log",
                     "route_table",
+                    "research_sources",
                     "query_requests",
                     "pending_information",
                     "assumptions",

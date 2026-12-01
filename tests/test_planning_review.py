@@ -8,7 +8,7 @@ import pytest
 from draft_helpers import negotiation_packet, packet, phase_packet
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
-from test_planning_research import fact, sources
+from test_planning_research import fact, search_plan_args, sources
 from test_planning_research import final as research_final
 from test_planning_workflow import gap, itinerary, map_response, requirements, tool_names
 from test_real_planner import configured
@@ -338,7 +338,7 @@ async def test_research_planner_and_reviewer_keep_private_thinking_isolated():
         names = tool_names(body)
         role = (
             "research"
-            if names == {"research_report"}
+            if names in ({"research_search_plan"}, {"research_report"})
             else "reviewer"
             if names == {"review_report"}
             else "planner"
@@ -347,7 +347,9 @@ async def test_research_planner_and_reviewer_keep_private_thinking_isolated():
         calls.append(body)
         assert "PRIVATE-THINKING" not in json.dumps(body["messages"])
         assert body["reasoning_effort"] == "high"
-        if role == "research":
+        if names == {"research_search_plan"}:
+            reply = completion("research_search_plan", search_plan_args(body), len(calls))
+        elif role == "research":
             reply = research_final(body, [fact()])
         elif role == "reviewer":
             context = json.loads(body["messages"][-1]["content"])
@@ -370,10 +372,11 @@ async def test_research_planner_and_reviewer_keep_private_thinking_isolated():
         requirements(), "deepseek", configured(), transport=httpx2.MockTransport(provider)
     )
     assert result["outcome"] == "ready", result
-    assert counters == {"planner": 2, "research": 1, "reviewer": 1}
-    assert result["usage"]["requests"] == 4
+    assert counters == {"planner": 2, "research": 2, "reviewer": 1}
+    assert result["usage"]["requests"] == 5
     assert [r["role"] for r in result["usage_observation"]["model_calls"]] == [
         "planner",
+        "research",
         "research",
         "planner",
         "reviewer",

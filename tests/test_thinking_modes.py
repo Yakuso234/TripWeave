@@ -7,7 +7,7 @@ import httpx2
 import pytest
 from draft_helpers import packet, phase_packet
 from pydantic import ValidationError
-from test_planning_research import fact, sources
+from test_planning_research import fact, search_plan_args, sources
 from test_planning_research import final as research_final
 from test_planning_workflow import gap, itinerary, map_response, requirements, tool_names
 from test_real_planner import configured
@@ -48,22 +48,15 @@ async def test_three_roles_think_at_configured_effort_and_only_explicit_context_
             return sources()
         body = json.loads(request.content)
         names = tool_names(body)
-        role = (
-            "reviewer"
-            if names == {"review_report"}
-            else "research"
-            if names == {"research_report"}
-            else "planner"
-        )
+        assert len(names) == 1
+        role = {
+            "draft_proposal": "planner",
+            "research_search_plan": "research",
+            "research_report": "research",
+            "review_report": "reviewer",
+        }[next(iter(names))]
         counters[role] += 1
         number = counters[role]
-        assert names == {
-            {
-                "planner": "draft_proposal",
-                "research": "research_report",
-                "reviewer": "review_report",
-            }[role]
-        }
         assert_mode(body, {"planner": planner, "research": research, "reviewer": reviewer}[role])
         assert "PRIVATE-THINKING" not in json.dumps(body["messages"])
         calls.append(body)
@@ -71,6 +64,8 @@ async def test_three_roles_think_at_configured_effort_and_only_explicit_context_
             response = completion(
                 "review_report", {"summary": "模拟认可", "suggestions": []}, len(calls)
             )
+        elif names == {"research_search_plan"}:
+            response = completion("research_search_plan", search_plan_args(body), len(calls))
         elif role == "research":
             context = json.loads(body["messages"][-1]["content"])
             assert context["tasks"][0]["sources"]
@@ -96,18 +91,19 @@ async def test_three_roles_think_at_configured_effort_and_only_explicit_context_
         requirements(), "deepseek", settings, transport=httpx2.MockTransport(provider)
     )
     assert result["outcome"] == "ready", result
-    assert counters == {"planner": 2, "research": 1, "reviewer": 1}
-    assert result["usage"]["requests"] == 4
+    assert counters == {"planner": 2, "research": 2, "reviewer": 1}
+    assert result["usage"]["requests"] == 5
     assert result["thinking_configuration"] == {
         "planner": {"enabled": True, "effort": planner},
         "research": {"enabled": True, "effort": research},
         "reviewer": {"enabled": True, "effort": reviewer},
     }
     assert "PRIVATE-THINKING" not in json.dumps(result)
-    assert [b["max_tokens"] for b in calls] == [6000, 4000, 6000, 6000]
+    assert [b["max_tokens"] for b in calls] == [6000, 4000, 4000, 6000, 6000]
     assert all("max_completion_tokens" not in b for b in calls)
     assert [r["phase"] for r in result["usage_observation"]["model_calls"]] == [
         "first_draft",
+        "research",
         "research",
         "revision",
         "review",

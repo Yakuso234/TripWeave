@@ -6,7 +6,7 @@ from copy import deepcopy
 import httpx2
 import pytest
 from draft_helpers import packet, phase_packet, reply, route_queries
-from test_planning_research import fact, sources
+from test_planning_research import fact, search_plan_args, sources
 from test_planning_workflow import gap, itinerary, map_response, requirements, tool_names
 from test_real_planner import configured, poi
 
@@ -459,7 +459,7 @@ async def test_identical_failed_batch_with_only_changed_reason_stops_before_glob
     assert all(r["status"] == "not_executed" for r in result["query_log"])
 
 
-async def test_research_prefetch_extracts_in_one_model_round_and_keeps_early_draft():
+async def test_research_plans_search_then_extracts_and_keeps_early_draft():
     calls, snapshots, searches = [], [], []
 
     async def persist(snapshot):
@@ -475,6 +475,9 @@ async def test_research_prefetch_extracts_in_one_model_round_and_keeps_early_dra
         body = json.loads(request.content)
         calls.append(body)
         names = tool_names(body)
+        if names == {"research_search_plan"}:
+            assert snapshots and snapshots[0]["draft"] == itinerary()
+            return reply("research_search_plan", search_plan_args(body))
         if names == {"research_report"}:
             task = json.loads(body["messages"][-1]["content"])["tasks"][0]
             assert task["sources"] and task["weekday"] == 6
@@ -499,9 +502,10 @@ async def test_research_prefetch_extracts_in_one_model_round_and_keeps_early_dra
         on_draft=persist,
     )
     assert result["outcome"] == "ready", result
-    assert len(calls) == 4 and len(searches) == 1
+    assert len(calls) == 5 and len(searches) == 1
     assert [c["role"] for c in result["usage_observation"]["model_calls"]] == [
         "planner",
+        "research",
         "research",
         "planner",
         "reviewer",

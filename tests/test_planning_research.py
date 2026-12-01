@@ -15,7 +15,12 @@ from test_real_planner import configured
 from tripweave.domain import Requirements
 from tripweave.planning_contracts import ResearchFact
 from tripweave.planning_research import research_missing_information
-from tripweave.research_evidence import carry_research_fact, usable_research_fact, validate_evidence
+from tripweave.research_evidence import (
+    carry_research_fact,
+    numbered_source,
+    usable_research_fact,
+    validate_evidence,
+)
 
 QUOTE = "2026-11-21开放时间09:00至17:00，16:00停止入场。"
 PLACES = {
@@ -34,6 +39,10 @@ def need(**changes):
     }
 
 
+def citation(source_id=1, paragraph_ids=(1,)):
+    return {"source_id": source_id, "paragraph_ids": list(paragraph_ids)}
+
+
 def fact(**changes):
     return {
         "place_id": "p0",
@@ -41,8 +50,7 @@ def fact(**changes):
         "field": "opening_hours",
         "status": "found",
         "value": "09:00至17:00开放。",
-        "source_ids": [1],
-        "quote": QUOTE,
+        "citations": [citation()],
         "windows": [{"day": 1, "start_time": "09:00", "end_time": "17:00"}],
         **changes,
     }
@@ -88,6 +96,25 @@ def final(body, facts):
     return completion([(tool, {"facts": facts})])
 
 
+def search_plan_args(body):
+    """Provide model-authored query strings for each assigned research task."""
+    context = json.loads(body["messages"][-1]["content"])
+    assert context["task"] == "plan_searches"
+    queries = []
+    for task in context["tasks"]:
+        assert "sources" not in task
+        prefix = f"{task['date']} {task['name'][:60]}"
+        queries.append(
+            {
+                "place_id": task["place_id"],
+                "day": task["day"],
+                "query": f"{prefix} 参观规则",
+                "fallback_query": f"{prefix} 官方参观须知",
+            }
+        )
+    return {"queries": queries}
+
+
 def sources(quote=QUOTE):
     return httpx2.Response(
         200,
@@ -103,7 +130,9 @@ def sources(quote=QUOTE):
     )
 
 
-async def run_research(provider, needs=None, *, settings=None, usage=None, on_progress=None):
+async def run_research(
+    provider, needs=None, *, settings=None, usage=None, on_progress=None, **research_options
+):
     settings = settings or configured()
     usage = usage or RunUsage()
     trace = []
@@ -131,8 +160,56 @@ async def run_research(provider, needs=None, *, settings=None, usage=None, on_pr
             trace,
             transport=transport,
             on_progress=on_progress,
+            **research_options,
         )
     return result, usage, trace
+
+
+async def test_archived_summary_reads_the_selected_document_and_reuses_saved_body():
+    url = "https://museum.example/holiday"
+    summary = {
+        "place_id": "p0",
+        "day": 1,
+        "date": "2026-11-21",
+        "kind": "search",
+        "queried_at": "fixture-time",
+        "sources": [numbered_source({"id": 1, "title": "假日公告", "url": url, "excerpt": "摘要"})],
+    }
+    calls = []
+
+    def provider(request):
+        calls.append(request.url.path)
+        body = json.loads(request.content)
+        if request.url.path.endswith("/tools/fetch"):
+            assert body["url"] == url
+            return httpx2.Response(200, json={"title": "假日公告", "content": QUOTE})
+        assert request.url.path.endswith("/chat/completions")
+        task = json.loads(body["messages"][-1]["content"])["tasks"][0]
+        assert task["sources"][0]["paragraphs"][0]["text"] == QUOTE
+        return final(body, [fact()])
+
+    needs = [need(source_url=url)]
+    result, usage, _ = await run_research(
+        provider,
+        needs,
+        prefetch=True,
+        archive=[summary],
+        search_attempts={("p0", 1, "opening_hours"): 2},
+    )
+    assert result["outcome"] == "complete" and usage.requests == 1
+    assert sum(path.endswith("/fetch") for path in calls) == 1
+    assert result["search_calls"] == 0
+    assert result["source_snapshots"][0]["kind"] == "fetch"
+    calls.clear()
+    reused, usage, _ = await run_research(
+        provider,
+        needs,
+        prefetch=True,
+        archive=[summary, *result["source_snapshots"]],
+    )
+    assert reused["facts"][0]["citations"][0]["url"] == url
+    assert len(calls) == usage.requests == 1
+    assert reused["source_snapshots"] == []
 
 
 async def test_found_facts_bind_citations_and_parallel_repeated_search_reuses_one_request():
@@ -169,9 +246,13 @@ async def test_found_facts_bind_citations_and_parallel_repeated_search_reuses_on
     assert result["search_calls"] == len(search_calls) == 1
     assert usage is shared and usage.requests == 3 and usage.input_tokens == 94
     assert all(item["evidence_status"] == "web_reported" for item in result["facts"])
-    assert result["facts"][0]["sources"] == [
-        {"title": "指定日期参观说明", "url": "https://museum.example/visit"}
+    source = {"title": "指定日期参观说明", "url": "https://museum.example/visit"}
+    saved = result["facts"][0]
+    assert saved["sources"] == [source]
+    assert saved["citations"] == [
+        {"source_id": 1, **source, "paragraphs": [{"id": 1, "text": QUOTE}]}
     ]
+    assert saved["quote"] == QUOTE and carry_research_fact(saved) == saved
     assert result["facts"][0]["date"] == "2026-11-21"
     assert result["facts"][0]["queried_at"]
     assert result["facts"][1]["last_admission"] == "16:00"
@@ -182,6 +263,14 @@ async def test_found_facts_bind_citations_and_parallel_repeated_search_reuses_on
     assert json.loads(model_calls[0]["messages"][-1]["content"])["tasks"][0]["fields"] == [
         "opening_hours",
         "last_admission",
+    ]
+    tool_sources = [
+        json.loads(message["content"])["sources"]
+        for message in model_calls[1]["messages"]
+        if message["role"] == "tool"
+    ]
+    assert tool_sources and tool_sources[0] == [
+        {"id": 1, **source, "paragraphs": [{"id": 1, "text": QUOTE}]}
     ]
     assert trace[-1]["event"] == "research_complete"
     assert [event for event in trace if event["event"] == "research_search_attempt"] == [
@@ -197,15 +286,16 @@ async def test_found_facts_bind_citations_and_parallel_repeated_search_reuses_on
 
 
 @pytest.mark.parametrize(
-    "changed",
+    "changed,code",
     [
-        {"source_ids": [2]},
-        {"quote": "这是模型编写的未出现文字。"},
-        {"windows": [{"day": 1, "start_time": "10:00", "end_time": "17:00"}]},
-        {"windows": []},
+        ({"citations": [citation(source_id=2)]}, "source_id_invalid"),
+        ({"citations": [citation(paragraph_ids=(2,))]}, "paragraph_id_invalid"),
+        ({"windows": []}, "opening_structure_missing"),
     ],
 )
-async def test_unbound_sources_or_unquoted_time_never_complete_a_critical_time_gap(changed):
+async def test_unbound_citations_or_incomplete_timing_never_complete_a_critical_time_gap(
+    changed, code
+):
     calls = []
 
     def provider(request):
@@ -221,7 +311,8 @@ async def test_unbound_sources_or_unquoted_time_never_complete_a_critical_time_g
     assert result["outcome"] == "needs_information"
     assert result["issues"][0]["missing_fields"] == ["opening_hours"]
     assert not result["facts"][0]["windows"]
-    if "source_ids" in changed or "quote" in changed:
+    assert any(item["code"] == code and not item["resolved"] for item in result["diagnostics"])
+    if "citations" in changed:
         assert result["facts"][0]["status"] == "unknown"
         assert result["facts"][0]["sources"] == []
     else:
@@ -258,38 +349,52 @@ async def test_missing_conflicting_or_unsourced_report_cannot_inject_a_fact(repo
     assert result["facts"][0]["status"] == "unknown"
 
 
-async def test_source_ids_are_scoped_to_each_place_and_date():
+async def test_paragraph_ids_are_scoped_to_each_place_and_day():
     calls = []
 
     def provider(request):
         if request.url.path.endswith("/tools/search"):
             query = json.loads(request.content)["query"]
-            return sources("另馆的资料不包含这些开放时刻。" if "另一处测试馆" in query else QUOTE)
+            return sources(
+                "另馆的资料只有一段。" if "另一处测试馆" in query else "本馆参观信息。\n\n" + QUOTE
+            )
         body = json.loads(request.content)
         calls.append(body)
         if len(calls) == 1:
             return completion(
                 [("search_place_information", {"place_id": pid, "day": 1}) for pid in ("p0", "p1")]
             )
-        return final(body, [fact(), fact(place_id="p1")])
+        return final(
+            body,
+            [
+                fact(citations=[citation(paragraph_ids=(2,))]),
+                fact(place_id="p1", citations=[citation(paragraph_ids=(2,))]),
+            ],
+        )
 
     result, _, _ = await run_research(provider, [need(), need(place_id="p1")])
     assert result["search_calls"] == 2
     assert [item["status"] for item in result["facts"]] == ["found", "unknown"]
+    assert result["facts"][0]["quote"] == QUOTE
+    assert any(
+        item["place_id"] == "p1" and item["code"] == "paragraph_id_invalid"
+        for item in result["diagnostics"]
+    )
 
 
-async def test_quote_explicitly_about_another_date_is_not_bound_to_the_requested_date():
+async def test_fact_for_another_day_is_not_bound_to_the_requested_day():
     calls = []
-    wrong_date_quote = QUOTE.replace("2026-11-21", "2026-11-20")
 
     def provider(request):
         if request.url.path.endswith("/tools/search"):
-            return sources(wrong_date_quote)
+            return sources()
         body = json.loads(request.content)
         calls.append(body)
         if len(calls) == 1:
             return completion([("search_place_information", {"place_id": "p0", "day": 1})])
-        return final(body, [fact(quote=wrong_date_quote)])
+        return final(
+            body, [fact(day=2, windows=[{"day": 2, "start_time": "09:00", "end_time": "17:00"}])]
+        )
 
     result, _, _ = await run_research(provider)
     assert result["outcome"] == "needs_information"
@@ -297,146 +402,117 @@ async def test_quote_explicitly_about_another_date_is_not_bound_to_the_requested
     assert result["facts"][0]["status"] == "unknown"
 
 
+def test_numbered_citations_bind_visitor_date_scope_and_venue_specific_rules_on_one_page():
+    paragraphs = [
+        "发布时间：2026年9月20日。10月7日另有公告。",
+        "国庆节前（9月25日至27日），以下时间适用于普通散客。",
+        "苏州博物馆本馆9:00开放，17:00闭馆，16:00停止入场；散客须在小程序预约。",
+        "苏州博物馆西馆9:00开放，20:00闭馆，19:00停止入场；散客无需预约。",
+        "团体参观另行预约，适用时间以团队通知为准。",
+    ]
+    expected = [
+        ("main", "reservation_requirement", "reservation_required", True, 3),
+        ("main", "last_admission", "last_admission", "16:00", 3),
+        ("west", "reservation_requirement", "reservation_required", False, 4),
+        ("west", "last_admission", "last_admission", "19:00", 4),
+    ]
+    unknown_facts = []
+    proposals = []
+    for place_id, field, typed_field, value, paragraph_id in expected:
+        unknown_facts.append(
+            {
+                "place_id": place_id,
+                "day": 1,
+                "field": field,
+                "date": "2026-09-26",
+                "status": "unknown",
+            }
+        )
+        proposals.append(
+            ResearchFact.model_validate(
+                fact(
+                    place_id=place_id,
+                    field=field,
+                    value=f"普通散客，9月26日：{value}",
+                    windows=[],
+                    citations=[citation(paragraph_ids=(2, paragraph_id))],
+                    **{typed_field: value},
+                )
+            )
+        )
+    source = numbered_source(
+        {
+            "id": 1,
+            "title": "苏州博物馆双馆参观须知",
+            "url": "https://museum.example/suzhou",
+            "excerpt": "\n\n".join(paragraphs),
+        }
+    )
+    facts, diagnostics = validate_evidence(
+        unknown_facts,
+        proposals,
+        {
+            (place_id, 1): {"error": None, "sources": [source], "queried_at": "fixture-time"}
+            for place_id in ("main", "west")
+        },
+    )
+
+    assert diagnostics == []
+    assert len(facts) == len(expected)
+    for result, (place_id, field, typed_field, value, paragraph_id) in zip(facts, expected):
+        assert (result["place_id"], result["field"], result["date"]) == (
+            place_id,
+            field,
+            "2026-09-26",
+        )
+        assert result[typed_field] == value and usable_research_fact(result)
+        assert result["quote"] == "\n\n".join([paragraphs[1], paragraphs[paragraph_id - 1]])
+        assert result["citations"] == [
+            {
+                "source_id": 1,
+                "title": source["title"],
+                "url": source["url"],
+                "paragraphs": [source["paragraphs"][1], source["paragraphs"][paragraph_id - 1]],
+            }
+        ]
+        assert result["evidence_status"] == "web_reported"
+
+
 @pytest.mark.parametrize(
-    ("field", "excerpt", "quote", "value", "error"),
+    "field,code",
     [
-        (
-            "reservation_required",
-            "可通过官方小程序预约。",
-            None,
-            True,
-            "reservation_requirement_not_supported",
-        ),
-        (
-            "reservation_required",
-            "团队必须预约。",
-            "必须预约",
-            True,
-            "reservation_requirement_not_supported",
-        ),
-        (
-            "reservation_required",
-            "散客免预约；节假日需预约。",
-            "散客免预约",
-            False,
-            "reservation_requirement_not_supported",
-        ),
-        (
-            "reservation_required",
-            "预约入口为官方小程序。",
-            None,
-            True,
-            "reservation_requirement_not_supported",
-        ),
-        ("reservation_required", "2026-11-21散客必须提前预约。", None, True, None),
-        ("reservation_required", "散客无需提前预约，团队须预约。", "散客无需提前预约", False, None),
-        ("reservation_required", "散客不再需要预约。", None, False, None),
-        (
-            "reservation_required",
-            "散客必须预约。",
-            None,
-            False,
-            "reservation_requirement_conflicts_with_quote",
-        ),
-        (
-            "reservation_required",
-            "2026-11-20散客必须提前预约。",
-            None,
-            True,
-            "explicit_date_mismatch",
-        ),
-        (
-            "reservation_required",
-            "2026-11-20散客必须提前预约。",
-            "散客必须提前预约",
-            True,
-            "reservation_requirement_not_supported",
-        ),
-        (
-            "last_admission",
-            "开放时间为09:00至17:00。",
-            None,
-            "17:00",
-            "admission_meaning_not_supported",
-        ),
-        ("last_admission", "17:00停止售票。", None, "17:00", "admission_meaning_not_supported"),
-        ("last_admission", "16:00停止入场，17:00闭馆。", None, "16:00", None),
-        ("last_admission", "下午5点停止入场。", None, "17:00", None),
-        ("last_admission", "Last admission at 5:30 p.m.", None, "17:30", None),
-        ("last_admission", "中午12点停止入场。", None, "12:00", None),
-        ("last_admission", "下午5点停止入场。", None, "05:00", "admission_time_not_in_quote"),
-        (
-            "last_admission",
-            "Last admission at 5:30 p.m.",
-            "Last admission at 5:30",
-            "05:30",
-            "admission_meaning_not_supported",
-        ),
-        (
-            "last_admission",
-            "16:00停止入场，17:00闭馆。",
-            None,
-            "17:00",
-            "admission_meaning_not_supported",
-        ),
-        (
-            "last_admission",
-            "16:00停止入场，17:00闭馆。",
-            None,
-            "18:00",
-            "admission_time_not_in_quote",
-        ),
-        (
-            "last_admission",
-            "夜场17:00停止入场。",
-            "17:00停止入场",
-            "17:00",
-            "admission_meaning_not_supported",
-        ),
-        (
-            "last_admission",
-            "最晚入场16:00。最晚入场17:00。",
-            "最晚入场16:00",
-            "16:00",
-            "admission_meaning_not_supported",
-        ),
+        ("reservation_requirement", "reservation_structure_missing"),
+        ("last_admission", "admission_structure_missing"),
     ],
 )
-def test_critical_booking_and_admission_require_semantically_matching_evidence(
-    field, excerpt, quote, value, error
-):
-    research_field = "reservation_requirement" if field == "reservation_required" else field
+def test_cited_prose_alone_does_not_create_a_typed_fact(field, code):
     empty = {
         "place_id": "p0",
         "day": 1,
-        "field": research_field,
+        "field": field,
         "date": "2026-11-21",
         "status": "unknown",
     }
-    proposal = ResearchFact.model_validate(
-        fact(**{"field": research_field, "quote": quote or excerpt, "windows": [], field: value})
-    )
-    searches = {
-        ("p0", 1): {
-            "error": None,
-            "sources": [
-                {
-                    "id": 1,
-                    "title": "模拟公告",
-                    "url": "https://museum.example/visit",
-                    "excerpt": excerpt,
-                }
-            ],
-            "queried_at": "2026-11-20T00:00:00+00:00",
+    source = numbered_source(
+        {
+            "id": 1,
+            "title": "参观说明",
+            "url": "https://museum.example/visit",
+            "excerpt": "散客必须预约。16:00停止入场。",
         }
-    }
-    facts, diagnostics = validate_evidence([empty], [proposal], searches)
-    if error:
-        assert facts == [empty] and diagnostics[0]["code"] == error
-        assert not usable_research_fact(facts[0])
-    else:
-        assert diagnostics == [] and usable_research_fact(facts[0])
-        assert facts[0][field] == value and facts[0]["evidence_status"] == "web_reported"
+    )
+    proposal = ResearchFact.model_validate(
+        fact(field=field, value=source["paragraphs"][0]["text"], windows=[])
+    )
+    facts, diagnostics = validate_evidence(
+        [empty],
+        [proposal],
+        {("p0", 1): {"error": None, "sources": [source], "queried_at": "fixture-time"}},
+    )
+
+    assert facts == [empty]
+    assert [item["code"] for item in diagnostics] == [code]
+    assert not usable_research_fact(facts[0])
 
 
 def test_continuation_rechecks_old_web_evidence_without_changing_user_supplied_facts():

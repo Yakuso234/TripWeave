@@ -20,7 +20,6 @@ _CLOCK = (
     r"(?P<hour>[01]?\d|2[0-3])(?::(?P<minute>[0-5]\d)|[点时](?:(?P<minute_cn>[0-5]?\d)分?|(?P<half>半))?)"
     r"(?![\d:])(?:\s*(?P<period_en>[ap]\.?m\.?)(?![a-z]))?"
 )
-_CLOCK_IN_TEXT = re.compile(_CLOCK, re.IGNORECASE)
 _ADMISSION_PATTERNS = (
     re.compile(
         rf"(?:最晚{_ENTRY}|(?:停止|截止){_ENTRY}|{_ENTRY}(?:时间)?截止|"
@@ -110,7 +109,11 @@ def reservation_value(required: bool) -> str:
 
 def carry_research_fact(fact: dict) -> dict:
     """Check legacy web claims again when restarting from a saved draft."""
-    if fact.get("evidence_status") != "web_reported" or fact.get("status") != "found":
+    if (
+        fact.get("evidence_status") != "web_reported"
+        or fact.get("status") != "found"
+        or fact.get("citations")
+    ):
         return fact
     quote = fact.get("quote") or ""
     field = fact["field"]
@@ -180,28 +183,18 @@ def conflicting_dates(target: str | None, text: str) -> list[str]:
     return sorted(dates)
 
 
-def clock_in_quote(value: str, quote: str) -> bool:
-    return any(
-        _time_of_day(match) == value for match in _CLOCK_IN_TEXT.finditer(normalize("NFKC", quote))
-    )
-
-
-def match_quote(quote: str, excerpt: str) -> tuple[str, str] | None:
-    """Match a continuous span, permitting whitespace changes only.
-
-    Keep a character-to-source offset map so the saved quote is actual source
-    text. Punctuation, numbers, negation and ordering are never fuzzy-matched.
-    Clock checks still use the original source span, not model-normalized text.
-    """
-    if quote in excerpt:
-        return quote, "exact"
-    needle = "".join(ch for ch in quote if not ch.isspace())
-    offsets = [i for i, ch in enumerate(excerpt) if not ch.isspace()]
-    haystack = "".join(excerpt[i] for i in offsets)
-    start = haystack.find(needle) if needle else -1
-    if start < 0:
-        return None
-    return excerpt[offsets[start] : offsets[start + len(needle) - 1] + 1], "whitespace"
+def numbered_source(source: dict) -> dict:
+    """Number the nonempty paragraphs of a provider excerpt in source order."""
+    blocks = re.split(r"\r?\n[^\S\r\n]*\r?\n", source["excerpt"])
+    paragraphs = [block.strip() for block in blocks if block.strip()]
+    return {
+        "id": source["id"],
+        "title": source["title"],
+        "url": source["url"],
+        "paragraphs": [
+            {"id": number, "text": text} for number, text in enumerate(paragraphs, start=1)
+        ],
+    }
 
 
 def diagnostic(fact, stage, code, message, *, origin="program", severity="error", **details):
@@ -281,157 +274,73 @@ def validate_evidence(empty_facts, proposals, searches):
             )
             continue
         by_id = {source["id"]: source for source in search["sources"]}
-        invalid = [sid for sid in fact.source_ids if sid not in by_id]
-        valid_ids = [sid for sid in fact.source_ids if sid in by_id]
-        if not valid_ids:
+        cited = defaultdict(set)
+        for citation in fact.citations:
+            cited[citation.source_id].update(citation.paragraph_ids)
+        if not cited or cited.keys() - by_id.keys():
             reject(
                 "evidence",
                 "source_id_invalid",
                 "引用的来源编号不属于该地点、日期的实际搜索结果。",
                 expected=sorted(by_id),
-                actual=fact.source_ids,
+                actual=list(cited),
             )
             continue
-        if invalid:
-            reject(
-                "evidence",
-                "extra_source_id_ignored",
-                "部分来源编号无效，已忽略；继续核对其余真实来源。",
-                severity="warning",
-                actual=invalid,
+        citations, invalid_paragraphs = [], []
+        for source_id, paragraph_ids in cited.items():
+            source = by_id[source_id]
+            paragraphs = {paragraph["id"]: paragraph for paragraph in source["paragraphs"]}
+            missing = paragraph_ids - paragraphs.keys()
+            if missing:
+                invalid_paragraphs.append(
+                    {"source_id": source_id, "paragraph_ids": sorted(missing)}
+                )
+                continue
+            citations.append(
+                {
+                    "source_id": source_id,
+                    "title": source["title"],
+                    "url": source["url"],
+                    "paragraphs": [paragraphs[number] for number in sorted(paragraph_ids)],
+                }
             )
-        quote = fact.quote.strip()
-        spans = {sid: match_quote(quote, by_id[sid]["excerpt"]) for sid in valid_ids}
-        missing = [sid for sid, span in spans.items() if span is None]
-        supported = {sid: span for sid, span in spans.items() if span is not None}
-        if len(quote) < 2 or not supported:
+        if invalid_paragraphs:
             reject(
                 "evidence",
-                "quote_not_in_source",
-                "引文无法在引用来源中连续匹配；仅允许空白格式差异，不接受改写或拼接。",
-                source_ids=missing or fact.source_ids,
-            )
-            continue
-        if missing:
-            reject(
-                "evidence",
-                "unsupported_reference_ignored",
-                "部分来源未包含引文，已移除这些引用；保留确实支持引文的来源。",
-                severity="warning",
-                source_ids=missing,
-            )
-        spans = supported
-        # Use actual source wording, with whitespace removed only for date detection.
-        source_quote = next(iter(spans.values()))[0]
-        target_date = empty["date"]
-        if other_dates := conflicting_dates(target_date, source_quote):
-            reject(
-                "evidence",
-                "explicit_date_mismatch",
-                "引文明示日期或直接给出的完整日期范围不包含旅行日期；不能据此确认适用性。",
-                expected=target_date,
-                actual=other_dates,
+                "paragraph_id_invalid",
+                "引用的段落编号不属于该来源的实际文字。",
+                actual=invalid_paragraphs,
             )
             continue
         item = fact.model_dump(mode="json", exclude={"unknown_reason", "unknown_detail"})
         if fact.field == "reservation_requirement":
-            stated = reservation_in_quote(source_quote, target_date)
-            supporting = {
-                sid: span
-                for sid, span in spans.items()
-                if stated is not None
-                and reservation_in_quote(by_id[sid]["excerpt"], target_date) is stated
-            }
-            if not supporting:
-                reject(
-                    "evidence",
-                    "reservation_requirement_not_supported",
-                    "引文及其上下文没有针对本次普通游客明确说明必约或免约；预约入口、团体和特殊时段规则不能替代。",
-                )
+            if fact.reservation_required is None:
+                reject("extraction", "reservation_structure_missing", "缺少是否必须预约的结论。")
                 continue
-            if fact.reservation_required is not stated:
-                reject(
-                    "extraction",
-                    "reservation_requirement_conflicts_with_quote",
-                    "须填写reservation_required并与引文的必约或免约结论一致。",
-                    actual=fact.reservation_required,
-                    expected=stated,
-                )
-                continue
-            item["value"] = reservation_value(stated)
-            spans = supporting
-            source_quote = next(iter(spans.values()))[0]
-        windows = item.get("windows", [])
-        invalid_times = [
-            value
-            for window in windows
-            for value in (window["start_time"], window["end_time"])
-            if not clock_in_quote(value, source_quote)
-        ]
-        if invalid_times:
-            item["windows"] = []
-            reject(
-                "evidence",
-                "opening_time_not_in_quote",
-                "开放窗口中的钟点没有对应原文依据，未采用该时间结构。",
-                actual=invalid_times,
-            )
-        if item["field"] == "last_admission":
-            cutoff = item.get("last_admission")
+            item["value"] = reservation_value(fact.reservation_required)
+        if fact.field == "last_admission":
+            cutoff = fact.last_admission
             if not cutoff:
                 reject("extraction", "admission_structure_missing", "缺少明确的最晚入场钟点。")
                 continue
-            if not clock_in_quote(cutoff, source_quote):
-                reject(
-                    "evidence",
-                    "admission_time_not_in_quote",
-                    "最晚入场钟点没有对应原文依据。",
-                    actual=cutoff,
-                )
-                continue
-            supporting = {
-                sid: span
-                for sid, span in spans.items()
-                if admission_supported(cutoff, span[0], target_date)
-                and admission_supported(cutoff, by_id[sid]["excerpt"], target_date)
-            }
-            if not supporting:
-                reject(
-                    "evidence",
-                    "admission_meaning_not_supported",
-                    "引文及其上下文未明确给出适用的最晚入场；闭馆、停止售票和冲突钟点不能用。",
-                    actual=cutoff,
-                )
-                continue
-            spans = supporting
-            source_quote = next(iter(spans.values()))[0]
             item["value"] = f"最晚 {cutoff} 入场"
-        if item.get("closed") is True and not any(
-            word in source_quote for word in ("闭馆", "关闭", "暂停开放", "不开放", "休馆")
-        ):
-            item["closed"] = None
-            reject("evidence", "closure_not_in_quote", "闭馆标识缺少明确文字依据，未采用该标识。")
-        if (
-            item["field"] == "opening_hours"
-            and not item["windows"]
-            and item.get("closed") is not True
-            and not invalid_times
-        ):
+        if fact.field == "opening_hours" and not fact.windows and fact.closed is not True:
             reject(
                 "extraction",
                 "opening_structure_missing",
                 "有带来源的描述，但缺少完整开放窗口或明确闭馆标识，无法计算可用时段。",
             )
-        item.pop("source_ids", None)
         item.update(
             date=empty["date"],
-            quote=source_quote,
-            sources=[{"title": by_id[sid]["title"], "url": by_id[sid]["url"]} for sid in spans],
+            citations=citations,
+            quote="\n\n".join(
+                paragraph["text"] for citation in citations for paragraph in citation["paragraphs"]
+            ),
+            sources=[
+                {"title": citation["title"], "url": citation["url"]} for citation in citations
+            ],
             queried_at=search["queried_at"],
             evidence_status="web_reported",
-            citation_match="whitespace"
-            if any(span[1] == "whitespace" for span in spans.values())
-            else "exact",
         )
         accepted[-1] = item
     # Unexpected identities are not silently rebound to a requested field.

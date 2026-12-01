@@ -2,18 +2,21 @@
 
 import asyncio
 from contextlib import asynccontextmanager, suppress
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
 import httpx2
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
+from .accounts import SESSION_COOKIE, SESSION_SECONDS
 from .api_cost import candidate_cost_view
 from .attraction_picker import (
     PICKER_VERSION,
@@ -35,18 +38,24 @@ from .storage import Store, StoreError
 STATIC = Path(__file__).parent / "static"
 
 
-def create_app(database: str | None = None) -> FastAPI:
+def create_app(database: str | None = None, *, require_accounts: bool | None = None) -> FastAPI:
     settings = Settings()
     target = database or (
         settings.database_url.get_secret_value() if settings.database_url else settings.database
     )
     store = Store(target)
     store.initialize()
-    session_keys: dict[str, SecretStr] = {}
+    accounts_enabled = settings.require_accounts if require_accounts is None else require_accounts
+    current_account: ContextVar[dict | None] = ContextVar("tripweave_account", default=None)
+    session_keys: dict[str, dict[str, SecretStr]] = {}
+
+    def owner():
+        account = current_account.get()
+        return account["id"] if account else None
 
     def provider_settings():
         settings = Settings()
-        overrides = session_keys.copy()
+        overrides = session_keys.get(owner() or "local", {}).copy()
         if settings.base_url.rstrip("/") not in (
             "https://api.deepseek.com",
             "https://api.deepseek.com/v1",
@@ -57,6 +66,10 @@ def create_app(database: str | None = None) -> FastAPI:
     class KeyUpdate(BaseModel):
         amap_api_key: SecretStr | None = None
         api_key: SecretStr | None = None
+
+    class Credentials(BaseModel):
+        username: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,47}$")
+        password: SecretStr = Field(min_length=10, max_length=128)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -94,7 +107,93 @@ def create_app(database: str | None = None) -> FastAPI:
             and origin != str(request.base_url).rstrip("/")
         ):
             return JSONResponse({"detail": "仅允许同源页面操作"}, status_code=403)
-        return await call_next(request)
+        path = request.url.path.rstrip("/")
+        if not path.startswith("/api/"):
+            return await call_next(request)
+        try:
+            account = None
+            public = path in (
+                "/api/health",
+                "/api/account",
+                "/api/account/register",
+                "/api/account/login",
+            )
+            if accounts_enabled and path != "/api/health":
+                account = await run_in_threadpool(
+                    store.read_session, request.cookies.get(SESSION_COOKIE, "")
+                )
+                if not account and not public:
+                    return JSONResponse({"detail": "请先登录"}, status_code=401)
+            if path.startswith("/api/trips/"):
+                trip_id = path.removeprefix("/api/trips/").split("/", 1)[0]
+                await run_in_threadpool(
+                    store.check_trip_owner, trip_id, account["id"] if account else None
+                )
+        except StoreError as exc:
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+        context = current_account.set(account)
+        try:
+            response = await call_next(request)
+        finally:
+            current_account.reset(context)
+        if path != "/api/health":
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request, exc):
+        from fastapi.exception_handlers import request_validation_exception_handler
+
+        if request.url.path.startswith("/api/account"):
+            return JSONResponse(
+                {"detail": "用户名须为 3–48 个英文字母、数字或 ._-，密码须为 10–128 字符。"},
+                status_code=422,
+            )
+        return await request_validation_exception_handler(request, exc)
+
+    @app.get("/api/account")
+    def account():
+        return {"enabled": accounts_enabled, "account": current_account.get()}
+
+    def open_session(account: dict, request: Request):
+        response = JSONResponse({"account": account})
+        token = store.create_session(account["id"])
+        old = request.cookies.get(SESSION_COOKIE)
+        if old:
+            store.delete_session(old)
+        response.set_cookie(
+            SESSION_COOKIE,
+            token,
+            max_age=SESSION_SECONDS,
+            httponly=True,
+            secure=request.url.scheme == "https",
+            samesite="strict",
+        )
+        return response
+
+    @app.post("/api/account/register")
+    def register(payload: Credentials, request: Request):
+        if not accounts_enabled:
+            raise HTTPException(404, "未启用账号")
+        return open_session(
+            store.register(payload.username.lower(), payload.password.get_secret_value()), request
+        )
+
+    @app.post("/api/account/login")
+    def login(payload: Credentials, request: Request):
+        if not accounts_enabled:
+            raise HTTPException(404, "未启用账号")
+        return open_session(
+            store.authenticate(payload.username.lower(), payload.password.get_secret_value()),
+            request,
+        )
+
+    @app.post("/api/account/logout")
+    def logout(request: Request):
+        store.delete_session(request.cookies.get(SESSION_COOKIE, ""))
+        response = JSONResponse({"account": None})
+        response.delete_cookie(SESSION_COOKIE, httponly=True, samesite="strict")
+        return response
 
     @app.get("/api/config")
     def config():
@@ -148,7 +247,7 @@ def create_app(database: str | None = None) -> FastAPI:
             "https://api.deepseek.com/v1",
         ):
             raise HTTPException(422, "自定义模型地址的密钥请通过本地 .env 配置")
-        session_keys.update(updated)
+        session_keys.setdefault(owner() or "local", {}).update(updated)
         return JSONResponse(config(), headers={"Cache-Control": "no-store"})
 
     @app.get("/api/catalog")
@@ -161,13 +260,15 @@ def create_app(database: str | None = None) -> FastAPI:
 
     @app.get("/api/preferences")
     def get_preferences():
-        profile = store.get_preferences()
+        profile = store.get_preferences(owner() or "local")
         profile["values"] = TravelPreferences.model_validate(profile["values"]).model_dump()
         return profile
 
     @app.put("/api/preferences")
     def save_preferences(payload: PreferencesUpdate):
-        return store.save_preferences(payload.values.model_dump(), payload.expected_revision)
+        return store.save_preferences(
+            payload.values.model_dump(), payload.expected_revision, owner() or "local"
+        )
 
     @app.post("/api/hotels/preview")
     async def preview_hotels(req: Requirements):
@@ -187,7 +288,7 @@ def create_app(database: str | None = None) -> FastAPI:
 
     @app.get("/api/trips")
     def list_trips():
-        return store.list_trips()
+        return store.list_trips(owner())
 
     async def build_attraction_preview(
         req: Requirements, selected_details: list[dict] | None = None
@@ -256,7 +357,7 @@ def create_app(database: str | None = None) -> FastAPI:
     @app.post("/api/trips")
     def create(req: Requirements):
         check_requirements(req)
-        return store.create_trip(req.model_dump(mode="json"))
+        return store.create_trip(req.model_dump(mode="json"), owner())
 
     class AttractionDraftUpdate(BaseModel):
         selection_revision: int = Field(ge=1)
@@ -386,6 +487,7 @@ def create_app(database: str | None = None) -> FastAPI:
         revision_notes: str = Field(default="", max_length=1500)
         expected_requirements_revision: int | None = Field(default=None, ge=1)
         supplied_facts: list[UserFact] = Field(default_factory=list, max_length=25)
+        resume_sources: bool = False
 
     @app.post("/api/trips/{trip_id}/plan")
     async def generate(trip_id: str, payload: PlanRequest):
@@ -406,7 +508,7 @@ def create_app(database: str | None = None) -> FastAPI:
         req = Requirements.model_validate(trip["requirements"])
         revision = payload.revision_notes.strip()
         continuation = None
-        if payload.supplied_facts:
+        if payload.supplied_facts or payload.resume_sources:
             if not payload.source_plan_id or expected is None or revision:
                 raise HTTPException(422, "补充资料时须指定草稿和当前需求版本")
             source = await run_in_threadpool(store.get_candidate, trip_id, payload.source_plan_id)
@@ -435,6 +537,13 @@ def create_app(database: str | None = None) -> FastAPI:
                 "itinerary": source["itinerary"],
                 "places": [p for p in source.get("places", []) if p["id"] in prior_ids],
                 "revision_request": revision,
+                "research_sources": [
+                    snapshot
+                    for snapshot in source.get("research_sources", [])
+                    if snapshot["day"] <= req.days
+                    and snapshot["date"]
+                    == (req.date + timedelta(days=snapshot["day"] - 1)).isoformat()
+                ],
             }
         elif revision:
             raise HTTPException(422, "请指定要修改的原方案")

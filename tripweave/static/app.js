@@ -7,6 +7,8 @@ let attractionPreview = null;
 let attractionTask = '';
 let toastTimer;
 let supplementDraft = null;
+let activeAccount = null;
+const tripStorageKey = () => activeAccount ? 'tripweave-v2-id:' + activeAccount.id : 'tripweave-v2-id';
 function toast(text){$('toast').textContent=text;$('toast').className='show';clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').className='',5500);}
 async function api(path, method = 'GET', body) {
   let response;
@@ -525,7 +527,8 @@ function supplementPanel(plan, requirements) {
   }).join('');
   return `<section class="card usage-panel"><h2>补充资料后继续</h2><p class="muted small">填写你已确认的项目。系统会沿用这份草稿继续修订，剩余缺口仍会提示。预约与余票请到官方渠道核对。</p>
     <form id="supplement-planning" data-candidate-id="${esc(plan.id)}">${fields}
-      <div class="actions"><button type="submit" class="btn" ${S.busy?'disabled':''}>补充资料并继续规划</button></div>
+      <div class="actions"><button type="submit" class="btn" ${S.busy?'disabled':''}>补充资料并继续规划</button>
+      ${plan.research_sources?.length ? button('用已有资料继续','resume-sources','secondary','type="button"') : ''}</div>
     </form></section>`;
 }
 function submitSupplement(form) {
@@ -757,7 +760,7 @@ function visibleFieldsValid() {
   return [...document.querySelectorAll('#app input, #app textarea')].every(el => el.reportValidity());
 }
 function rememberTrip(trip) {
-  localStorage.setItem('tripweave-v2-id', trip.id);
+  localStorage.setItem(tripStorageKey(), trip.id);
   const summary = {id:trip.id, requirements:trip.requirements,
     requirements_revision:trip.requirements_revision, accepted_version:trip.accepted_version};
   S.history = [summary, ...S.history.filter(t => t.id !== trip.id)].slice(0, 20);
@@ -935,9 +938,15 @@ const actions = {
     attractionPreview = null;
     S.trip = null; S.candidate = null; S.error = null; S.planHistory = []; S.historyOpen = false; resetHotels();
     S.draft = draftFrom(S.travelProfile.values); S.step = 1; S.day = 1; S.visitDayInputs = Object.create(null);
-    localStorage.removeItem('tripweave-v2-id'); go('preferences');
+    localStorage.removeItem(tripStorageKey()); go('preferences');
   }),
   generate:() => generate(),
+  'resume-sources':() => {
+    const plan = shownPlan();
+    if (plan?.outcome === 'needs_information' && !stalePlan(plan)) {
+      return generate({source_plan_id:plan.id,resume_sources:true});
+    }
+  },
   revise:() => { S.revisionText = ''; go('revision'); },
   'submit-revision':() => {
     const field = $('revision-text');
@@ -1120,19 +1129,60 @@ document.addEventListener('input', event => {
 window.addEventListener('hashchange', () => {
   const page = location.hash.slice(1);
   S.page = Object.hasOwn(pages, page) ? page : 'overview'; render();
-  if (S.page === 'attractions' && !currentAttractionPreview()) void busy(restoreAttractionDraft);
+  if (S.draft && S.page === 'attractions' && !currentAttractionPreview()) void busy(restoreAttractionDraft);
 });
+function showSignIn() {
+  document.querySelector('.site-header nav').hidden = true;
+  $('connection').hidden = true;
+  $('app').innerHTML = `<section class="card form-card">
+    <h1>登录旅行工作台</h1>
+    <form id="account-form">
+      <label class="field">用户名<input name="username" autocomplete="username" minlength="3" maxlength="48" required></label>
+      <label class="field">密码<input type="password" name="password" autocomplete="current-password" minlength="10" maxlength="128" required></label>
+      <p id="account-error" role="alert"></p>
+      <div class="actions"><button class="btn" name="intent" value="login">登录</button>
+      <button class="btn secondary" name="intent" value="register">创建账号</button></div>
+    </form></section>`;
+  const form = $('account-form');
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const intent = event.submitter?.value || 'login';
+    const {username, password} = Object.fromEntries(new FormData(form));
+    const buttons = [...form.querySelectorAll('button')];
+    buttons.forEach(button => button.disabled = true);
+    try {
+      await api('/account/' + intent, 'POST', {username:username.trim(), password});
+      location.reload();
+    } catch (error) {
+      $('account-error').textContent = error.message;
+      buttons.forEach(button => button.disabled = false);
+    }
+  });
+}
 (async () => {
   try {
+    const session = await api('/account');
+    if (session.enabled && !session.account) { showSignIn(); return; }
+    activeAccount = session.account;
+    if (activeAccount) {
+      const logout = document.createElement('button');
+      logout.className = 'status-link';
+      logout.textContent = '退出 ' + activeAccount.username;
+      logout.addEventListener('click', async () => {
+        try { await api('/account/logout', 'POST'); location.reload(); }
+        catch (error) { toast(error.message); }
+      });
+      $('connection').after(logout);
+    }
     [S.config, S.travelProfile, S.history] = await Promise.all([
       api('/config'), api('/preferences'), api('/trips'),
     ]);
     S.draft = draftFrom(S.travelProfile.values);
-    const id = localStorage.getItem('tripweave-v2-id');
+    const id = localStorage.getItem(tripStorageKey());
     if (id) {
       try { adoptTrip(await api('/trips/' + id)); await loadPlanHistory(true); }
       catch (error) {
-        if (error.status === 404) localStorage.removeItem('tripweave-v2-id');
+        if (error.status === 404) localStorage.removeItem(tripStorageKey());
         else S.error = error.message;
       }
     }

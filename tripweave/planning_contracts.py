@@ -67,6 +67,7 @@ class PlanningNeed(Contract):
     question: str = Field(
         min_length=1, max_length=300, description="用于网页检索的具体场馆问题，省略个人信息"
     )
+    source_url: Annotated[str, Field(max_length=2048)] | None = None
 
     @field_validator("fields", mode="before")
     @classmethod
@@ -88,16 +89,21 @@ class PlanningInformationRequest(Contract):
     reason: str = Field(min_length=1, max_length=500)
 
 
+EvidenceNumber = Annotated[int, Field(ge=1, strict=True)]
+
+
+class ResearchCitation(Contract):
+    source_id: EvidenceNumber
+    paragraph_ids: list[EvidenceNumber] = Field(min_length=1, max_length=4)
+
+
 class ResearchFact(Contract):
     place_id: PlaceId
     day: int = Field(ge=1, le=7)
     field: ResearchField
     status: Literal["found", "unknown"]
     value: str = Field(default="", max_length=600)
-    source_ids: list[Annotated[int, Field(ge=1, strict=True)]] = Field(
-        default_factory=list, max_length=3
-    )
-    quote: str = Field(default="", max_length=650)
+    citations: list[ResearchCitation] = Field(default_factory=list, max_length=3)
     windows: list[TimeWindow] = Field(default_factory=list, max_length=14)
     closed: bool | None = None
     last_admission: Clock | None = None
@@ -117,22 +123,12 @@ class ResearchFact(Contract):
     ) = None
     unknown_detail: str = Field(default="", max_length=400)
 
-    @field_validator("source_ids", mode="before")
-    @classmethod
-    def unique_sources(cls, values):
-        return (
-            list(dict.fromkeys(values))
-            if isinstance(values, list) and all(isinstance(value, int) for value in values)
-            else values
-        )
-
     @model_validator(mode="after")
     def evidence_and_field_scope(self):
         if self.status == "unknown":
             if (
                 self.value
-                or self.source_ids
-                or self.quote
+                or self.citations
                 or self.windows
                 or self.closed is not None
                 or self.last_admission is not None
@@ -142,8 +138,8 @@ class ResearchFact(Contract):
             return self
         if self.unknown_reason is not None or self.unknown_detail:
             raise ValueError("已找到的事实不能同时标记未知原因")
-        if not self.value or not self.quote or not self.source_ids:
-            raise ValueError("已找到的事实须提供内容、来源编号和原文摘录")
+        if not self.value or not self.citations:
+            raise ValueError("已找到的事实须提供内容、来源编号和段落编号")
         if self.field != "opening_hours" and (self.windows or self.closed is not None):
             raise ValueError("开放窗口和闭馆标识只能用于opening_hours")
         if self.field != "last_admission" and self.last_admission is not None:
@@ -162,6 +158,28 @@ class ResearchFollowup(Contract):
     day: int = Field(ge=1, le=7)
     query: str | None = Field(default=None, min_length=1, max_length=128)
     source_id: int | None = Field(default=None, ge=1, strict=True)
+
+
+class ResearchSearchQuery(Contract):
+    place_id: PlaceId
+    day: int = Field(ge=1, le=7)
+    query: str = Field(min_length=1, max_length=128)
+    fallback_query: str = Field(min_length=1, max_length=128)
+
+    @field_validator("query", "fallback_query", mode="before")
+    @classmethod
+    def normalize_spacing(cls, value):
+        return " ".join(value.split()) if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def distinct_queries(self):
+        if self.query.casefold() == self.fallback_query.casefold():
+            raise ValueError("备用搜索词需要更换检索方向，不能重复首查")
+        return self
+
+
+class ResearchSearchPlan(Contract):
+    queries: list[ResearchSearchQuery] = Field(min_length=1, max_length=5)
 
 
 class ResearchReport(Contract):
@@ -419,9 +437,11 @@ def validate_research_facts(output, facts: list[dict]) -> list[dict]:
                             key: fact.get(key) for key in ("windows", "closed", "last_admission")
                         },
                         "actual": {"start_time": stop.start_time, "end_time": stop.end_time},
+                        "field": field,
                         "evidence_status": evidence_status,
                         "source_ids": fact.get("source_ids", []),
                         "sources": fact.get("sources", []),
+                        "citations": fact.get("citations", []),
                         "queried_at": fact.get("queried_at"),
                         "quote": fact.get("quote", ""),
                     }

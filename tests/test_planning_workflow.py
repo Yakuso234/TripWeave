@@ -1,5 +1,6 @@
 """Actual SDK/LangGraph orchestration with deterministic supplier HTTP responses."""
 
+import asyncio
 import json
 from copy import deepcopy
 
@@ -67,6 +68,32 @@ def gap(*, field="opening_hours", day=1, place_id="p0"):
 
 def tool_names(body):
     return {tool["function"]["name"] for tool in body["tools"]}
+
+
+def search_plan_reply(body, number=1):
+    assert tool_names(body) == {"research_search_plan"}
+    prompt = json.loads(body["messages"][-1]["content"])
+    assert prompt["task"] == "plan_searches"
+    labels = {
+        "opening_hours": "开放时间",
+        "last_admission": "停止入场",
+        "reservation_channel": "预约入口",
+        "reservation_requirement": "预约要求",
+    }
+    queries = []
+    for task in prompt["tasks"]:
+        assert "sources" not in task
+        terms = " ".join(labels[field] for field in task["fields"])
+        query = f"{task['name']} {terms}"
+        queries.append(
+            {
+                "place_id": task["place_id"],
+                "day": task["day"],
+                "query": query,
+                "fallback_query": f"{query} 参观说明",
+            }
+        )
+    return completion("research_search_plan", {"queries": queries}, number)
 
 
 async def run(req, provider, *, limit=6):
@@ -246,6 +273,9 @@ async def test_planner_research_return_uses_independent_context_and_shared_usage
         if number == 1:
             events.append("planner_gap")
             return completion("draft_proposal", packet(itinerary(), needs=gap()["needs"]), number)
+        if "research_search_plan" in tool_names(body):
+            events.append("research_search_plan")
+            return search_plan_reply(body, number)
         if "research_report" in tool_names(body):
             events.append("research_report")
             assert "search_place_information" not in tool_names(body)
@@ -255,12 +285,18 @@ async def test_planner_research_return_uses_independent_context_and_shared_usage
 
     result = await run(requirements(notes=PRIVATE_NOTE), provider)
     assert result["outcome"] == "ready", result
-    assert result["usage"] == {"requests": 4, "input_tokens": 42 * 4, "output_tokens": 20 * 4}
+    assert result["usage"] == {"requests": 5, "input_tokens": 42 * 5, "output_tokens": 20 * 5}
     assert result["research_rounds"] == result["research_search_calls"] == len(searches) == 1
-    assert events == ["planner_gap", "search_http", "research_report", "planner_resume"]
-    research_messages = json.dumps(models[1]["messages"])
+    assert events == [
+        "planner_gap",
+        "research_search_plan",
+        "search_http",
+        "research_report",
+        "planner_resume",
+    ]
+    research_messages = json.dumps([call["messages"] for call in models[1:3]])
     assert PRIVATE_NOTE not in research_messages and "draft_stops" not in research_messages
-    research_prompt = json.loads(models[1]["messages"][-1]["content"])
+    research_prompt = json.loads(models[2]["messages"][-1]["content"])
     assert set(research_prompt) == {
         "city",
         "tasks",
@@ -272,11 +308,214 @@ async def test_planner_research_return_uses_independent_context_and_shared_usage
     assert research_prompt["tasks"][0]["date"] == "2026-11-21"
     assert research_prompt["tasks"][0]["sources"]
     assert PRIVATE_NOTE not in json.dumps(searches)
-    resumed = json.loads(models[2]["messages"][-1]["content"])
+    resumed = json.loads(models[3]["messages"][-1]["content"])
     assert resumed["draft"] == itinerary()
-    assert resumed["planning_facts"][0]["evidence_status"] == "web_reported"
-    assert resumed["planning_facts"][0]["sources"][0]["url"] == "https://museum.example/visit"
-    assert result["research_facts"] == resumed["planning_facts"]
+    shown = resumed["planning_facts"][0]
+    saved = result["research_facts"][0]
+    assert shown["evidence_status"] == "web_reported"
+    assert shown["citations"][0]["url"] == "https://museum.example/visit"
+    assert shown == {key: value for key, value in saved.items() if key not in {"sources", "quote"}}
+    assert saved["sources"][0]["url"] == "https://museum.example/visit"
+    assert saved["quote"] == saved["citations"][0]["paragraphs"][0]["text"]
+
+
+@pytest.mark.parametrize("late_rejection", [False, True])
+async def test_planner_rejects_one_cited_field_without_an_extra_model_call(late_rejection):
+    reason = "第1号来源第1段只说明团体开放时间，本次是个人参观。"
+
+    def provider(request):
+        if request.url.host != "api.deepseek.com":
+            return map_response(request)
+        if request.url.path.endswith("/tools/search"):
+            return sources("2026-11-21开放时间12:00至18:00（仅限团体），个人预约见微信小程序。")
+        body = json.loads(request.content)
+        if "research_search_plan" in tool_names(body):
+            return search_plan_reply(body)
+        if "research_report" in tool_names(body):
+            return completion(
+                "research_report",
+                {
+                    "facts": [
+                        fact(
+                            value="12:00至18:00开放。",
+                            windows=[{"day": 1, "start_time": "12:00", "end_time": "18:00"}],
+                        ),
+                        fact(field="reservation_channel", value="微信小程序", windows=[]),
+                    ]
+                },
+                1,
+            )
+        assert tool_names(body) == {"draft_proposal"}
+        context = json.loads(body["messages"][-1]["content"])
+        if context["task"] == "first_draft":
+            needs = gap()["needs"]
+            needs[0]["fields"].append("reservation_channel")
+            return completion("draft_proposal", packet(itinerary(), needs=needs), 1)
+        opening, channel = context["planning_facts"]
+        assert opening["field"] == "opening_hours"
+        assert "仅限团体" in opening["citations"][0]["paragraphs"][0]["text"]
+        assert channel["field"] == "reservation_channel"
+        if late_rejection and not context["validation_issues"]:
+            return completion("draft_proposal", phase_packet(context, itinerary(), queries=[]), 1)
+        if late_rejection:
+            issue = context["validation_issues"][0]
+            assert issue["code"] == "reported_opening_window"
+            assert issue["citations"] == opening["citations"]
+            assert "quote" not in issue and "sources" not in issue
+        rejections = [
+            {"place_id": "p0", "day": 1, "field": "opening_hours", "reason": reason},
+            {"place_id": "p0", "day": 2, "field": "reservation_channel", "reason": "日期错误"},
+        ]
+        return completion(
+            "draft_proposal",
+            phase_packet(context, itinerary(), queries=[]) | {"research_rejections": rejections},
+            1,
+        )
+
+    result = await run(requirements(), provider)
+    assert result["outcome"] == "needs_information", result
+    assert result["usage"]["requests"] == 4 + late_rejection
+    assert result["research_rounds"] == result["research_search_calls"] == 1
+    assert [
+        (item["day"], item["field"], item["evidence_status"]) for item in result["research_facts"]
+    ] == [
+        (1, "opening_hours", "web_reported"),
+        (1, "reservation_channel", "web_reported"),
+        (1, "opening_hours", "unknown"),
+    ]
+    assert result["research_facts"][0]["citations"]
+    assert result["research_facts"][-1]["citations"] == []
+    assert result["research_facts"][-1]["windows"] == []
+    assert result["issues"][0]["missing_fields"] == ["opening_hours"]
+    diagnostic = result["issues"][0]["diagnostics"][0]
+    assert diagnostic["code"] == "planner_rejected"
+    assert diagnostic["message"] == reason
+    restored = PlanningContinuation.from_candidate(requirements(), result, [])
+    assert restored.facts == [result["research_facts"][-1], result["research_facts"][1]]
+    assert restored.search_attempts[("p0", 1, "opening_hours")] == 1
+    assert restored.diagnostics == [diagnostic]
+
+
+async def test_research_searches_model_queries_concurrently_within_limit():
+    needs = [
+        *gap(place_id="p0")["needs"],
+        *gap(place_id="p0", field="last_admission")["needs"],
+        *gap(place_id="p1")["needs"],
+        *gap(place_id="p2")["needs"],
+    ]
+    queries = {pid: f'"合成场馆{pid}" site:museum.example 节日公告' for pid in ("p0", "p1", "p2")}
+    two_requests_started = asyncio.Event()
+    in_flight = peak_in_flight = 0
+    searches = []
+
+    async def provider(request):
+        nonlocal in_flight, peak_in_flight
+        if request.url.host != "api.deepseek.com":
+            return map_response(request)
+        body = json.loads(request.content)
+        if request.url.path.endswith("/tools/search"):
+            searches.append(body)
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            if in_flight == 2:
+                two_requests_started.set()
+            try:
+                await asyncio.wait_for(two_requests_started.wait(), timeout=2)
+                await asyncio.sleep(0)
+                return sources()
+            finally:
+                in_flight -= 1
+        prompt = json.loads(body["messages"][-1]["content"])
+        if tool_names(body) == {"research_search_plan"}:
+            tasks = prompt["tasks"]
+            assert [(t["place_id"], t["day"], t["fields"]) for t in tasks] == [
+                ("p0", 1, ["opening_hours", "last_admission"]),
+                ("p1", 1, ["opening_hours"]),
+                ("p2", 1, ["opening_hours"]),
+            ]
+            return completion(
+                "research_search_plan",
+                {
+                    "queries": [
+                        {
+                            "place_id": pid,
+                            "day": 1,
+                            "query": query,
+                            "fallback_query": f"{query} 补充通知",
+                        }
+                        for pid, query in queries.items()
+                    ]
+                },
+                2,
+            )
+        if tool_names(body) == {"research_report"}:
+            assert len(searches) == 3 and in_flight == 0
+            assert all(task["sources"] for task in prompt["tasks"])
+            return completion(
+                "research_report",
+                {
+                    "facts": [
+                        *(fact(place_id=pid) for pid in queries),
+                        fact(field="last_admission", windows=[], last_admission="16:00"),
+                    ]
+                },
+                3,
+            )
+        initial = prompt["task"] == "first_draft"
+        return completion(
+            "draft_proposal",
+            packet(itinerary(), needs=needs if initial else [], queries=None if initial else []),
+            1 if initial else 4,
+        )
+
+    result = await run(requirements(), provider)
+
+    assert result["outcome"] == "ready", result
+    assert result["research_search_calls"] == len(searches) == 3
+    assert {body["query"] for body in searches} == set(queries.values())
+    question = needs[0]["question"]
+    assert {body["query"]: body["ori_question"] for body in searches} == {
+        queries["p0"]: f"{question} {question}",
+        queries["p1"]: question,
+        queries["p2"]: question,
+    }
+    assert peak_in_flight == 2
+
+
+async def test_research_rejects_model_query_for_unrequested_place_before_search():
+    attempted_plans = []
+
+    def provider(request):
+        if request.url.host != "api.deepseek.com":
+            return map_response(request)
+        assert request.url.path.endswith("/chat/completions")
+        body = json.loads(request.content)
+        if tool_names(body) == {"research_search_plan"}:
+            attempted_plans.append(body)
+            return completion(
+                "research_search_plan",
+                {
+                    "queries": [
+                        {
+                            "place_id": "p1",
+                            "day": 1,
+                            "query": "其他场馆开放时间",
+                            "fallback_query": "其他场馆官方公告",
+                        }
+                    ]
+                },
+                len(attempted_plans) + 1,
+            )
+        assert tool_names(body) == {"draft_proposal"}
+        assert not attempted_plans
+        return completion("draft_proposal", packet(itinerary(), needs=gap()["needs"]), 1)
+
+    result = await run(requirements(), provider)
+
+    assert len(attempted_plans) == 2
+    assert result["outcome"] == "incomplete", result
+    assert result["research_search_calls"] == 0
+    assert any(item["code"] == "model_output_invalid" for item in result["research_diagnostics"])
 
 
 async def test_fact_return_allows_one_full_revision_then_restores_local_repairs():
@@ -296,6 +535,8 @@ async def test_fact_return_allows_one_full_revision_then_restores_local_repairs(
             return sources()
         body = json.loads(request.content)
         calls.append(body)
+        if "research_search_plan" in tool_names(body):
+            return search_plan_reply(body, len(calls))
         if "research_report" in tool_names(body):
             return completion("research_report", {"facts": [fact()]}, len(calls))
         planners.append(body)
@@ -309,9 +550,9 @@ async def test_fact_return_allows_one_full_revision_then_restores_local_repairs(
 
     result = await run(requirements(days=2, notes=PRIVATE_NOTE), provider)
     assert result["outcome"] == "ready", result
-    assert result["usage"]["requests"] == 5
+    assert result["usage"]["requests"] == 6
     assert result["itinerary"] == original
-    research_input = json.dumps(calls[1]["messages"])
+    research_input = json.dumps([call["messages"] for call in calls[1:3]])
     assert "PRIVATE-DRAFT-REASON" not in research_input and PRIVATE_NOTE not in research_input
     after_facts = json.loads(planners[1]["messages"][-1]["content"])
     assert after_facts["draft"] == first and "revision_days" not in after_facts
@@ -340,6 +581,8 @@ async def test_unknown_returns_to_planner_once_but_service_failure_stops(search_
                 else httpx2.Response(200, json={"results": []})
             )
         models.append(body)
+        if "research_search_plan" in tool_names(body):
+            return search_plan_reply(body, len(models))
         if "research_report" in tool_names(body):
             return completion(
                 "research_report",
@@ -368,7 +611,7 @@ async def test_unknown_returns_to_planner_once_but_service_failure_stops(search_
     assert (
         result["usage"]["requests"]
         == len(models)
-        == {"unknown": 3, "no_results": 4, "service_error": 2}[search_mode]
+        == {"unknown": 4, "no_results": 5, "service_error": 3}[search_mode]
     )
     assert result["draft"] == itinerary()
     assert result["research_rounds"] == 1
@@ -392,6 +635,8 @@ async def test_second_information_request_can_research_and_reach_approved_plan()
         calls.append(body)
         if "review_report" in tool_names(body):
             return completion("review_report", {"summary": "认可", "suggestions": []}, len(calls))
+        if "research_search_plan" in tool_names(body):
+            return search_plan_reply(body, len(calls))
         if "research_report" in tool_names(body):
             task = json.loads(body["messages"][-1]["content"])["tasks"][0]
             answer = (
@@ -417,10 +662,10 @@ async def test_second_information_request_can_research_and_reach_approved_plan()
             len(calls),
         )
 
-    result = await run(requirements(), provider)
+    result = await run(requirements(), provider, limit=8)
     assert result["outcome"] == "ready", result
     assert result["research_rounds"] == len(searches) == 2
-    assert result["usage"]["requests"] == 6 and len(calls) == 5  # wrapper supplies review
+    assert result["usage"]["requests"] == 8 and len(calls) == 7  # wrapper supplies review
     assert {f["field"] for f in result["research_facts"]} == {"opening_hours", "last_admission"}
     assert result["issues"] == [] and result["review"]["status"] == "approved"
 
@@ -436,6 +681,8 @@ async def test_research_limit_includes_recovery_and_filters_mixed_requests():
             return sources()
         body = json.loads(request.content)
         prompt = json.loads(body["messages"][-1]["content"])
+        if "research_search_plan" in tool_names(body):
+            return search_plan_reply(body)
         if "research_report" in tool_names(body):
             tasks = prompt.get("tasks") or prompt["recovery_tasks"]
             fields = tasks[0].get("fields") or [tasks[0]["field"]]
@@ -504,6 +751,8 @@ async def test_reservation_channel_does_not_resolve_requirement_or_availability(
             )
         body = json.loads(request.content)
         prompt = json.loads(body["messages"][-1]["content"])
+        if "research_search_plan" in tool_names(body):
+            return search_plan_reply(body)
         if "research_report" in tool_names(body):
             assert prompt["tasks"][0]["fields"] == ["reservation_channel"]
             return completion(
@@ -515,9 +764,8 @@ async def test_reservation_channel_does_not_resolve_requirement_or_availability(
                             "day": 1,
                             "field": "reservation_channel",
                             "status": "found",
-                            "source_ids": [1],
                             "value": "官方小程序",
-                            "quote": "请从官方小程序预约。",
+                            "citations": [{"source_id": 1, "paragraph_ids": [1]}],
                         }
                     ]
                 },
@@ -578,13 +826,15 @@ async def test_research_and_planning_cannot_each_reset_the_request_budget():
             return sources()
         body = json.loads(request.content)
         calls.append(body)
+        if "research_search_plan" in tool_names(body):
+            return search_plan_reply(body, len(calls))
         if "research_report" in tool_names(body):
             return completion("research_report", {"facts": [fact()]}, len(calls))
         return completion("draft_proposal", packet(itinerary(), needs=gap()["needs"]), len(calls))
 
-    result = await run(requirements(), provider, limit=2)
+    result = await run(requirements(), provider, limit=3)
     assert result["outcome"] == "incomplete", result
-    assert result["usage"]["requests"] == len(calls) == 2
+    assert result["usage"]["requests"] == len(calls) == 3
     assert result["research_rounds"] == len(searches) == 1
     assert result["research_facts"][0]["status"] == "found"
     assert result["draft"] == itinerary() and result["itinerary"] is None
@@ -605,6 +855,8 @@ async def test_move_to_unresearched_day_keeps_a_declared_critical_gap_open():
             return sources()
         body = json.loads(request.content)
         calls.append(body)
+        if "research_search_plan" in tool_names(body):
+            return search_plan_reply(body, len(calls))
         if "research_report" in tool_names(body):
             return completion("research_report", {"facts": [fact()]}, len(calls))
         planners.append(body)
@@ -618,7 +870,7 @@ async def test_move_to_unresearched_day_keeps_a_declared_critical_gap_open():
     assert result["outcome"] == "needs_information", result
     assert result["draft"] == moved and result["itinerary"] is None
     assert result["research_rounds"] == len(searches) == 1
-    assert result["usage"]["requests"] == len(calls) == 3
+    assert result["usage"]["requests"] == len(calls) == 4
     issue = next(i for i in result["issues"] if i["code"] == "critical_fact_date_missing")
     assert issue["day"] == 2 and issue["place_id"] == "p0"
     assert issue["missing_fields"] == ["opening_hours"]
@@ -776,6 +1028,9 @@ def test_user_reservation_information_resumes_saved_draft_through_review(tmp_pat
             return sources()
         body = json.loads(request.content)
         prompt = json.loads(body["messages"][-1]["content"])
+        if "research_search_plan" in tool_names(body):
+            model_roles.append("research_search_plan")
+            return search_plan_reply(body)
         if "research_report" in tool_names(body):
             model_roles.append("research")
             return completion(
@@ -810,7 +1065,17 @@ def test_user_reservation_information_resumes_saved_draft_through_review(tmp_pat
                 ("reservation_requirement", "当天必须提前预约"),
                 ("reservation_channel", "官方微信小程序"),
             ]
-            return completion("draft_proposal", packet(updated, queries=[]), 1)
+            rejected_user_fact = {
+                "place_id": "p0",
+                "day": 1,
+                "field": "reservation_requirement",
+                "reason": "尝试拒收用户确认的字段",
+            }
+            return completion(
+                "draft_proposal",
+                packet(updated, queries=[]) | {"research_rejections": [rejected_user_fact]},
+                1,
+            )
         needs = (
             gap(field="reservation_requirement")["needs"] if prompt["task"] == "first_draft" else []
         )
@@ -848,11 +1113,19 @@ def test_user_reservation_information_resumes_saved_draft_through_review(tmp_pat
         assert response.status_code == 200, response.text
         candidate = response.json()
         assert candidate["outcome"] == "ready" and candidate["review"]["status"] == "approved"
+        assert all(d["code"] != "planner_rejected" for d in candidate["research_diagnostics"])
         assert candidate["source_plan_id"] == source["id"] and candidate["itinerary"] == updated
         assert candidate["route_table"][0]["status"] == "map_estimate"
         saved_run = client.get(base + "/planning-runs").json()["runs"][0]
         assert saved_run["route_table"] == candidate["route_table"]
-        assert model_roles == ["first_draft", "research", "revision", "revision", "reviewer"]
+        assert model_roles == [
+            "first_draft",
+            "research_search_plan",
+            "research",
+            "revision",
+            "revision",
+            "reviewer",
+        ]
         assert len(searches) == len(routes) == 1
         assert client.get(base).json()["accepted_version"] == 0
         history = client.get(base + "/history").json()["candidates"]

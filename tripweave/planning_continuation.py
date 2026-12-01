@@ -1,7 +1,7 @@
 """Restore saved draft evidence and bind user-supplied facts to specific gaps."""
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Annotated, Literal
 
@@ -112,6 +112,7 @@ class PlanningContinuation:
     search_attempts: dict
     limits: list[dict]
     diagnostics: list[dict]
+    research_sources: list[dict] = field(default_factory=list)
 
     @classmethod
     def from_candidate(cls, req: Requirements, source: dict, supplied: list[UserFact]):
@@ -193,4 +194,5 @@ class PlanningContinuation:
                 {**item, "resolved": True} if fact_key(item) in additions else item
                 for item in source.get("research_diagnostics", [])
             ],
+            research_sources=source.get("research_sources", []),
         )
