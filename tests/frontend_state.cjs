@@ -536,7 +536,7 @@ test('complex existing windows are preserved read-only and can be removed explic
   assert.match(html,/第 1 天 · 10:00–12:00/);
   assert.match(html,/第 2 天 · 14:00–17:00/);
   assert.match(html,/已完整保留/);
-  assert.doesNotMatch(html,/data-visit-field=/);
+  assert.doesNotMatch(html,/data-visit-field="(?:place_query|days|start_time|end_time|min_duration_minutes)"/);
   inputVisit(h,'existing','start_time','09:00');
   assert.deepEqual(copy(h.S.draft.visit_constraints[0]),original);
   h.changeDraft('notes','另加普通偏好');
@@ -1112,6 +1112,19 @@ test('unverified ticket status remains distinct from user-supplied reservation f
   const html=h.itinerary();
   assert.match(html,/票务核实状态<\/strong> 购票要求待核实 · 实时余票待核实/);
   assert.match(html,/你补充的资料.*须实名预约/);
+  candidate.ticket_checks=[{day:stop.day,place_id:stop.place_id,start_time:stop.start_time,
+    confirmed:false,sources:[{url:'https://example.org/tickets',title:'购票指南'},
+      {url:'javascript:alert(1)',title:'无效链接'}]}];
+  candidate.mode='deepseek';
+  const pending=h.itinerary();
+  assert.match(pending,/出发前确认该场次余票/);
+  assert.match(pending,/data-action="confirm-ticket"/);
+  assert.match(pending,/https:\/\/example.org\/tickets/);
+  assert.doesNotMatch(pending,/javascript:/);
+  assert.equal(h.canAccept(),true);
+  candidate.ticket_checks[0].confirmed=true;
+  assert.match(h.itinerary(),/你已确认该场次有票/);
+  assert.doesNotMatch(h.itinerary(),/data-action="confirm-ticket"/);
 });
 
 

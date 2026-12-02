@@ -46,14 +46,29 @@ class UserReservationChannel(FactScope):
     channel: str = Field(min_length=1, max_length=300)
 
 
+class UserTicketConfirmation(FactScope):
+    field: Literal["ticket_availability"]
+    start_time: Clock
+    confirmed: Literal[True]
+
+
 UserFact = Annotated[
-    UserOpeningHours | UserLastAdmission | UserReservationRequirement | UserReservationChannel,
+    UserOpeningHours
+    | UserLastAdmission
+    | UserReservationRequirement
+    | UserReservationChannel
+    | UserTicketConfirmation,
     Field(discriminator="field"),
 ]
 
 
 def fact_key(fact):
     return fact["place_id"], fact["day"], fact["field"]
+
+
+def stored_fact_key(fact):
+    key = fact_key(fact)
+    return (*key, fact.get("start_time")) if key[2] == "ticket_availability" else key
 
 
 def user_fact_entries(item: UserFact, req: Requirements) -> list[dict]:
@@ -88,6 +103,8 @@ def user_fact_entries(item: UserFact, req: Requirements) -> list[dict]:
         ]
     if isinstance(item, UserReservationChannel):
         return [{**entry, "value": item.channel}]
+    if isinstance(item, UserTicketConfirmation):
+        return [{**entry, "value": "用户确认拟定场次有票", "start_time": item.start_time}]
     facts = [
         {
             **entry,
@@ -128,20 +145,32 @@ class PlanningContinuation:
         }
         places = source.get("places", [])
         known_ids = {place["id"] for place in places}
+        draft = Itinerary.model_validate(source["draft"])
         additions = {}
         for item in supplied:
             key = item.place_id, item.day, item.field
             if key not in gaps or item.place_id not in known_ids or item.day > req.days:
                 raise ValueError("补充资料必须对应这份草稿中待确认的地点、日期和字段")
+            if isinstance(item, UserTicketConfirmation) and not any(
+                (stop.place_id, stop.day, stop.start_time)
+                == (item.place_id, item.day, item.start_time)
+                and stop.kind in {"activity", "booking"}
+                for stop in draft.stops
+            ):
+                raise ValueError("请确认本草稿中对应的入场时段")
             for entry in user_fact_entries(item, req):
-                if fact_key(entry) in additions:
+                if stored_fact_key(entry) in additions:
                     raise ValueError("同一地点、日期和字段请只填写一次")
-                additions[fact_key(entry)] = entry
+                additions[stored_fact_key(entry)] = entry
 
-        latest = {fact_key(fact): fact for fact in source.get("research_facts", [])}
+        latest = {stored_fact_key(fact): fact for fact in source.get("research_facts", [])}
         # An optional booking channel may accompany a missing booking requirement.
         # Keep previously confirmed user facts immutable in subsequent continuations.
-        if any(latest.get(key, {}).get("evidence_status") == "user_reported" for key in additions):
+        if any(
+            latest.get(key, {}).get("evidence_status") == "user_reported"
+            and key[2] != "ticket_availability"
+            for key in additions
+        ):
             raise ValueError("这份草稿已有用户补充的同一字段，请保留原资料")
         latest.update(additions)
         requests = source.get("research_requests", [])
@@ -170,7 +199,7 @@ class PlanningContinuation:
                     attempts[(event["place_id"], event["day"], field)] += 1
 
         return cls(
-            draft=Itinerary.model_validate(source["draft"]),
+            draft=draft,
             places=places,
             facts=[carry_research_fact(fact) for fact in latest.values()],
             new_facts=list(additions.values()),

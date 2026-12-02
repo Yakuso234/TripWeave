@@ -51,6 +51,9 @@ class VisitConstraint(Contract):
     windows: list[TimeWindow] = Field(min_length=1, max_length=14)
     min_duration_minutes: int = Field(default=60, ge=1, le=720)
     fixed: bool = False
+    require_ticket_confirmation: bool = Field(
+        default=False, description="此景点的拟定入场场次必须由用户确认有票"
+    )
 
     @model_validator(mode="after")
     def identity_and_fixed_window(self):

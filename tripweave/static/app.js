@@ -136,12 +136,13 @@ function visitConstraintsForm() {
       const input = (label,key,type,value,attrs='') => `<label class="field">${label}<input data-visit-field="${key}" data-constraint-id="${esc(item.constraint_id)}" type="${type}" value="${esc(value)}" ${attrs} required></label>`;
       return `<fieldset class="visit-constraint"><legend>时间要求 ${index+1}</legend><div class="actions">${remove}</div>${editableVisitConstraint(item)
         ? `<div class="field-grid">${input('必去景点名称','place_query','text',item.place_query,'maxlength="200"')}${input('可选第几天','days','text',S.visitDayInputs[item.constraint_id] ?? windows.map(window=>window.day).join(','),'placeholder="例如：1,2，任选一天" inputmode="text" maxlength="30"')}</div><div class="field-grid">${input('可开始游玩的时间','start_time','time',first.start_time)}${input('须结束游玩的时间','end_time','time',first.end_time)}${input('至少游玩多久（分钟）','min_duration_minutes','number',item.min_duration_minutes,'min="1" max="720"')}</div>`
-        : `<p><strong>${esc(item.place_query || (S.draft.selected_attractions || []).find(place=>place.id===item.place_id)?.name || '已确认景点')}</strong> · 至少 ${esc(item.min_duration_minutes)} 分钟</p><ul>${windows.map(window=>`<li>第 ${esc(window.day)} 天 · ${esc(window.start_time)}–${esc(window.end_time)}</li>`).join('')}</ul><p class="muted small">这条要求含不同时间窗口或精确安排，已完整保留。需要替换时，请删除后重新添加。</p>`}</fieldset>`;
+        : `<p><strong>${esc(item.place_query || (S.draft.selected_attractions || []).find(place=>place.id===item.place_id)?.name || '已确认景点')}</strong> · 至少 ${esc(item.min_duration_minutes)} 分钟</p><ul>${windows.map(window=>`<li>第 ${esc(window.day)} 天 · ${esc(window.start_time)}–${esc(window.end_time)}</li>`).join('')}</ul><p class="muted small">这条要求含不同时间窗口或精确安排，已完整保留。需要替换时，请删除后重新添加。</p>`}
+        <label class="small"><input type="checkbox" data-visit-field="require_ticket_confirmation" data-constraint-id="${esc(item.constraint_id)}" ${item.require_ticket_confirmation?'checked':''}> 必须先确认此景点拟定场次有票</label></fieldset>`;
     }).join('') : '<p class="muted small">尚未添加景点时间要求。</p>'}</section>`;
 }
 function updateVisitConstraint(id, key, value) {
   const items = S.draft.visit_constraints || [], index = items.findIndex(item=>item.constraint_id===id);
-  if (index < 0 || !editableVisitConstraint(items[index])) return;
+  if (index < 0 || (key !== 'require_ticket_confirmation' && !editableVisitConstraint(items[index]))) return;
   const item = items[index];
   let update;
   if (key === 'place_query') update = {...item,place_query:value,place_id:null};
@@ -154,6 +155,8 @@ function updateVisitConstraint(id, key, value) {
     update = {...item,windows:item.windows.map(window=>({...window,[key]:value}))};
   } else if (key === 'min_duration_minutes') {
     update = {...item,min_duration_minutes:value === '' ? null : Number(value)};
+  } else if (key === 'require_ticket_confirmation') {
+    update = {...item,require_ticket_confirmation:value};
   } else return;
   changeDraft('visit_constraints',items.map((entry,i)=>i===index ? update : entry));
 }
@@ -479,7 +482,7 @@ function researchPanel(plan) {
     ${diagnostics.length ? `<ol>${diagnostics.map(d=>`<li><strong>第 ${esc(d.day)} 天 · ${esc(places.get(d.place_id) || d.place_id)} · ${esc(names[d.field] || d.field)}</strong><p>${esc(d.origin === 'model' ? '研究 Agent 判断（待核实）' : '程序检测')}${d.attempt ? ' · 第 '+esc(d.attempt)+' 次核检' : ''}${d.resolved ? ' · 已解决' : d.severity === 'warning' ? ' · 提示' : ''}</p><p>${esc(d.message)}</p>${d.actual == null ? '' : `<p class="small">提取/返回值：${esc(Array.isArray(d.actual)?d.actual.join('、'):String(d.actual))}</p>`}</li>`).join('')}</ol>` : '<p class="muted small">尚无逐字段诊断记录。</p>'}
     <p class="muted small">来源可追溯不等于现实已核实；研究判断不当作程序已确认的事实。预算耗尽与资料未知分别显示。</p></details></section>`;
 }
-const supplementableFields = new Set(['opening_hours','last_admission','reservation_requirement','reservation_channel']);
+const supplementableFields = new Set(['opening_hours','last_admission','reservation_requirement','reservation_channel','ticket_availability']);
 function supplementGaps(plan) {
   if (plan.outcome !== 'needs_information' || !plan.draft || plan.trip_id !== S.trip?.id || stalePlan(plan)) return [];
   const places = new Map((plan.places || []).map(place => [place.id, place.name]));
@@ -487,9 +490,10 @@ function supplementGaps(plan) {
   for (const issue of plan.issues || []) {
     if (issue.category !== 'missing_fact' || !places.has(issue.place_id) || !issue.day) continue;
     for (const field of issue.missing_fields || []) {
-      if (!supplementableFields.has(field)) continue;
+      if (!supplementableFields.has(field) || (field === 'ticket_availability' && !issue.start_time)) continue;
       const scope = [issue.place_id,issue.day];
-      gaps.set(JSON.stringify([...scope,field]),{place_id:issue.place_id,day:issue.day,field,name:places.get(issue.place_id)});
+      gaps.set(JSON.stringify([...scope,field, ...(issue.start_time ? [issue.start_time] : [])]),
+        {place_id:issue.place_id,day:issue.day,field,start_time:issue.start_time,name:places.get(issue.place_id)});
     }
   }
   return [...gaps.values()].map(gap => ({
@@ -502,7 +506,11 @@ function supplementGaps(plan) {
 }
 function supplementPanel(plan, requirements) {
   const gaps = supplementGaps(plan);
-  if (!gaps.length) return '';
+  if (!gaps.length) {
+    const legacy = plan.outcome === 'needs_information' && plan.draft && !stalePlan(plan)
+      && plan.issues?.some(issue=>!issue.start_time && issue.missing_fields?.includes('ticket_availability'));
+    return legacy ? `<section class="card"><h2>重新核对草稿</h2><p>普通余票可留作出发前待办。</p>${button('用已有资料继续','resume-sources','secondary')}</section>` : '';
+  }
   const values = supplementDraft?.id === plan.id ? supplementDraft.values : {};
   const fields = gaps.map((gap,index) => {
     const key = 'gap-'+index;
@@ -516,6 +524,8 @@ function supplementPanel(plan, requirements) {
         <option value="no" ${values[key]==='no'?'selected':''}>无需提前预约</option></select></label>${gap.offerChannel?channel:''}`;
     } else if (gap.field === 'reservation_channel') {
       controls = channel;
+    } else if (gap.field === 'ticket_availability') {
+      controls = `<label class="small"><input type="checkbox" name="${key}" ${values[key]?'checked':''}> 已确认 ${esc(gap.start_time)} 入场时段有票</label>`;
     } else if (gap.field === 'last_admission') {
       controls = input('最后可入场的时刻','','time');
     } else {
@@ -549,6 +559,8 @@ function submitSupplement(form) {
       if (values[key]) supplied.push({...scope,required:values[key]==='yes',...(channel?{channel}:{})});
     } else if (field === 'reservation_channel') {
       if (channel) supplied.push({...scope,channel});
+    } else if (field === 'ticket_availability') {
+      if (values[key]) supplied.push({...scope,confirmed:true,start_time:gap.start_time});
     } else if (field === 'last_admission') {
       if (values[key]) supplied.push({...scope,last_admission:values[key]});
     } else {
@@ -608,8 +620,17 @@ function timelineStop(plan, stops, day, index) {
     ? `<div class="leg">↗ 从上一站${esc(leg.mode)}约${esc(leg.duration_minutes)}分钟${leg.distance_meters?' · '+(leg.distance_meters/1000).toFixed(1)+'公里':''} · ${esc(leg.source)}</div>`
     : '';
   const kind = ({activity:'城市体验',booking:'固定预约',meal:'用餐建议',hotel:'住宿安排'})[stop.kind] || '活动';
+  const ticket = ['activity','booking'].includes(stop.kind) && plan.ticket_checks?.find(check =>
+    check.day === day && check.place_id === stop.place_id && check.start_time === stop.start_time);
+  const ticketActions = ticket && !ticket.confirmed && !stalePlan(plan) && plan.mode === 'deepseek'
+    ? `<div class="actions">${button('已确认有票','confirm-ticket','secondary tiny',`data-ticket-index="${plan.ticket_checks.indexOf(ticket)}"`)}
+      ${button('该场次没票，调整行程','revise-ticket','secondary tiny',`data-ticket-index="${plan.ticket_checks.indexOf(ticket)}"`)}</div>`
+    : '';
+  const ticketSources = ticket?.sources?.filter(source => /^https?:\/\//i.test(source.url))
+    .map(source => `<a href="${esc(source.url)}" target="_blank" rel="noopener noreferrer">${esc(source.title || '资料来源')}</a>`).join(' · ');
   return `<article class="stop"><div class="stop-time">${esc(stop.start_time)}<small>至 ${esc(stop.end_time)}</small></div>
     <div>${transferSummary(stop)}${tag(kind)}<h3>${esc(stopHeading(stop,place))}</h3>${route}
+    ${ticket ? `<p class="small"><strong>${ticket.confirmed ? '你已确认该场次有票' : '出发前确认该场次余票'}</strong>${ticketSources ? ' · '+ticketSources : ''}</p>${ticketActions}` : ''}
     <p>安排建议：${esc(stop.reason)}</p><div class="stop-meta">${esc(place.address||'')} · ${esc(place.source||'来源待确认')}</div></div></article>`;
 }
 function queryRecords(items, places) {
@@ -682,7 +703,8 @@ function itinerarySummary(plan, requirements, issues) {
   const supplied = (plan.research_facts || []).filter(fact => fact.evidence_status === 'user_reported');
   const ticketChecks = [
     plan.ticket_status?.purchase_requirement === 'unverified' ? '购票要求待核实' : '',
-    plan.ticket_status?.availability === 'unverified' ? '实时余票待核实' : '',
+    plan.ticket_status?.availability === 'unverified'
+      && (!plan.ticket_checks?.length || plan.ticket_checks.some(check=>!check.confirmed)) ? '实时余票待核实' : '',
   ].filter(Boolean);
   return `<section class="card summary-card">
     <div class="section-title"><h2>行程摘要</h2>${tag(check, !isReadyPlan(plan))}</div>
@@ -808,7 +830,9 @@ async function busy(action) {
   } finally { S.busy = false; render(); }
 }
 async function generate(revisionRequest = {}) {
-  if (!S.config.map_configured || !S.config.model_configured) {
+  const recordTicket = isReadyPlan(shownPlan()) && revisionRequest.supplied_facts?.length === 1
+    && revisionRequest.supplied_facts[0].field === 'ticket_availability';
+  if (!recordTicket && (!S.config.map_configured || !S.config.model_configured)) {
     S.error = !S.config.map_configured ? '请先配置高德Web服务Key，再生成真实行程。' : '请先配置DeepSeek Key。';
     toast(S.error);
     go('settings');
@@ -941,6 +965,21 @@ const actions = {
     localStorage.removeItem(tripStorageKey()); go('preferences');
   }),
   generate:() => generate(),
+  'confirm-ticket':(control) => {
+    const plan = shownPlan(), check = plan?.ticket_checks?.[control.dataset.ticketIndex];
+    if (!check || check.confirmed || stalePlan(plan)) return;
+    const {place_id,day,start_time} = check;
+    return generate({source_plan_id:plan.id,supplied_facts:[
+      {field:'ticket_availability',place_id,day,start_time,confirmed:true},
+    ]});
+  },
+  'revise-ticket':(control) => {
+    const plan = shownPlan(), check = plan?.ticket_checks?.[control.dataset.ticketIndex];
+    if (!check || stalePlan(plan)) return;
+    const place = plan.places.find(p=>p.id===check.place_id)?.name || check.place_id;
+    S.revisionText = `第${check.day}天 ${check.start_time} 的${place}场次无票。请调整受影响的站点，尽量保留其他安排。`;
+    go('revision');
+  },
   'resume-sources':() => {
     const plan = shownPlan();
     if (plan?.outcome === 'needs_information' && !stalePlan(plan)) {
@@ -1109,7 +1148,8 @@ document.addEventListener('input', event => {
     return;
   }
   if (event.target.dataset.visitField) {
-    updateVisitConstraint(event.target.dataset.constraintId,event.target.dataset.visitField,event.target.value);
+    updateVisitConstraint(event.target.dataset.constraintId,event.target.dataset.visitField,
+      event.target.type === 'checkbox' ? event.target.checked : event.target.value);
     return;
   }
   if (event.target.id === 'revision-text') S.revisionText = event.target.value;

@@ -15,7 +15,11 @@ from test_research_planner_context import completion
 
 import tripweave.app as application
 from tripweave.domain import Requirements
-from tripweave.planning_continuation import PlanningContinuation, UserReservationRequirement
+from tripweave.planning_continuation import (
+    PlanningContinuation,
+    UserReservationRequirement,
+    UserTicketConfirmation,
+)
 from tripweave.real_planner import run_plan
 
 PRIVATE_NOTE = "PRIVATE-NOTE-MUST-NOT-REACH-RESEARCH"
@@ -806,10 +810,11 @@ async def test_reservation_channel_does_not_resolve_requirement_or_availability(
     assert [(fact["field"], fact["status"]) for fact in planners[1]["planning_facts"]] == [
         ("reservation_channel", "found"),
     ]
-    assert result["research_limits"][0]["code"] == "live_availability_unverified"
-    assert result["research_limits"][0]["search_attempts"] == 0
-    assert result["outcome"] == "needs_information"
-    assert result["issues"][0]["missing_fields"] == ["ticket_availability"]
+    assert result["research_limits"] == []
+    assert result["outcome"] == "ready"
+    assert result["review"]["status"] == "approved"
+    assert result["ticket_checks"][0]["start_time"] == "10:00"
+    assert result["ticket_checks"][0]["confirmed"] is False
 
 
 async def test_shared_budget_exhaustion_retains_failed_draft_and_original_problem():
@@ -1155,6 +1160,98 @@ def test_user_reservation_information_resumes_saved_draft_through_review(tmp_pat
         assert client.post(base + "/plan", json=payload).status_code == 409
 
 
+def test_ready_ticket_confirmation_saves_new_version_without_provider_calls(tmp_path, monkeypatch):
+    monkeypatch.delenv("AMAP_API_KEY", raising=False)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    app = application.create_app(str(tmp_path / "tickets.sqlite3"), require_accounts=False)
+    with TestClient(app) as client:
+        trip = client.post("/api/trips", json={"date": "2026-11-21"}).json()
+        url = f"/api/trips/{trip['id']}"
+        check = {"place_id": "p0", "day": 1, "start_time": "10:00", "confirmed": False}
+        source = {
+            "id": "test-ready-ticket",
+            "trip_id": trip["id"],
+            "status": "ready",
+            "outcome": "ready",
+            "mode": "deepseek",
+            "itinerary": itinerary(),
+            "requirements_revision": 1,
+            "base_version": 0,
+            "review": {"status": "approved"},
+            "ticket_checks": [check],
+        }
+        app.state.store.add_candidate(source)
+        payload = {
+            "source_plan_id": source["id"],
+            "expected_requirements_revision": 1,
+            "supplied_facts": [
+                {
+                    "place_id": "p0",
+                    "day": 1,
+                    "field": "ticket_availability",
+                    "start_time": "11:00",
+                    "confirmed": True,
+                }
+            ],
+        }
+        assert client.post(url + "/plan", json=payload).status_code == 422
+        payload["supplied_facts"][0]["start_time"] = "10:00"
+        response = client.post(url + "/plan", json=payload)
+        assert response.status_code == 200
+        saved = response.json()
+        assert saved["id"] != source["id"] and saved["itinerary"] == source["itinerary"]
+        assert saved["ticket_checks"][0]["confirmed"] is True
+        assert app.state.store.get_candidate(trip["id"], source["id"])["ticket_checks"] == [check]
+        assert client.post(url + f"/candidates/{saved['id']}/accept").status_code == 200
+
+
+async def test_explicit_ticket_gate_requires_confirmation_for_the_planned_time():
+    req = requirements(
+        visit_constraints=[
+            {
+                "constraint_id": "p0-ticket",
+                "place_query": "接口景点0",
+                "windows": [{"day": 1, "start_time": "10:00", "end_time": "13:00"}],
+                "require_ticket_confirmation": True,
+            }
+        ]
+    )
+    plan = itinerary()
+    supplied = UserTicketConfirmation(
+        field="ticket_availability", place_id="p0", day=1, start_time="10:00", confirmed=True
+    )
+
+    def provider(request):
+        if request.url.host != "api.deepseek.com":
+            return map_response(request)
+        assert request.url.path.endswith("/chat/completions")
+        body = json.loads(request.content)
+        context = json.loads(body["messages"][-1]["content"])
+        if context.get("revision_days"):
+            assert context["revision_days"] == [1]
+        return completion("draft_proposal", phase_packet(context, plan), 1)
+
+    result = await run(req, provider)
+    assert result["outcome"] == "needs_information"
+    assert [issue["code"] for issue in result["issues"]] == ["ticket_confirmation_required"]
+    assert result["ticket_checks"][0]["required"] is True
+    with pytest.raises(ValueError, match="对应的入场时段"):
+        PlanningContinuation.from_candidate(
+            req, result, [supplied.model_copy(update={"start_time": "11:00"})]
+        )
+    continuation = PlanningContinuation.from_candidate(req, result, [supplied])
+    ready = await run_plan(
+        req,
+        "deepseek",
+        configured(),
+        transport=httpx2.MockTransport(with_approved_review(provider)),
+        continuation=continuation,
+    )
+    assert ready["outcome"] == "ready"
+    assert ready["ticket_checks"][0]["confirmed"] is True
+    assert ready["research_search_calls"] == 0
+
+
 @pytest.mark.parametrize("also_missing", [False, True])
 async def test_repeating_user_supplied_facts_does_not_mark_them_missing(also_missing):
     req = requirements()
@@ -1192,7 +1289,7 @@ async def test_repeating_user_supplied_facts_does_not_mark_them_missing(also_mis
         body = json.loads(request.content)
         context = json.loads(body["messages"][-1]["content"])
         if tool_names(body) == {"review_report"}:
-            assert not also_missing and context["program_issues"] == []
+            assert context["program_issues"] == []
             assert context["queried_data"]["planning_facts"][0]["reservation_required"] is True
             return completion(
                 "review_report", {"summary": "已查看用户提供资料。", "suggestions": []}, 3
@@ -1208,13 +1305,10 @@ async def test_repeating_user_supplied_facts_does_not_mark_them_missing(also_mis
         transport=httpx2.MockTransport(provider),
         continuation=continuation,
     )
-    assert result["outcome"] == ("needs_information" if also_missing else "ready"), result
+    assert result["outcome"] == "ready", result
     assert result["research_search_calls"] == 0 and len(prompts) == 2
     assert prompts[1]["research_limits"][0]["code"] == "user_fact_supplied"
-    if also_missing:
-        assert result["draft"] == original
-    else:
-        assert result["itinerary"] == original and result["review"]["status"] == "approved"
+    assert result["itinerary"] == original and result["review"]["status"] == "approved"
     missing = [field for issue in result["issues"] for field in issue.get("missing_fields", [])]
-    assert missing == (["ticket_availability"] if also_missing else [])
+    assert missing == []
     assert any(fact.get("reservation_required") is True for fact in result["research_facts"])

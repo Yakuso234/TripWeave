@@ -30,7 +30,12 @@ from .evidence import load_evidence
 from .identity import WORKSPACE_ID
 from .maps import MapClient, MapError
 from .model_usage import planning_budget
-from .planning_continuation import PlanningContinuation, UserFact
+from .planning_continuation import (
+    PlanningContinuation,
+    UserFact,
+    UserTicketConfirmation,
+    user_fact_entries,
+)
 from .real_planner import map_configured, prepare, run_plan
 from .settings import Settings
 from .storage import Store, StoreError
@@ -493,13 +498,6 @@ def create_app(database: str | None = None, *, require_accounts: bool | None = N
     async def generate(trip_id: str, payload: PlanRequest):
         if payload.mode != "deepseek":
             raise HTTPException(422, "新行程仅支持 DeepSeek 规划")
-        settings = provider_settings()
-        if not map_configured(settings):
-            raise HTTPException(
-                422, "尚未配置AMAP_API_KEY，请先接入真实地图；系统不会输出固定演示行程"
-            )
-        if not settings.configured:
-            raise HTTPException(422, "尚未配置DeepSeek API Key，请在接入设置保存后重试")
         trip = await run_in_threadpool(store.get_trip, trip_id)
         expected = payload.expected_requirements_revision
         if expected is not None and trip["requirements_revision"] != expected:
@@ -512,6 +510,48 @@ def create_app(database: str | None = None, *, require_accounts: bool | None = N
             if not payload.source_plan_id or expected is None or revision:
                 raise HTTPException(422, "补充资料时须指定草稿和当前需求版本")
             source = await run_in_threadpool(store.get_candidate, trip_id, payload.source_plan_id)
+            if (
+                source["status"] == "ready"
+                and source.get("outcome", "ready") == "ready"
+                and (source.get("review") is None or source["review"]["status"] == "approved")
+                and source["requirements_revision"] == trip["requirements_revision"]
+                and (
+                    source["base_version"] == trip["accepted_version"]
+                    or source["id"] == (previous or {}).get("id")
+                )
+                and len(payload.supplied_facts) == 1
+                and isinstance(ticket := payload.supplied_facts[0], UserTicketConfirmation)
+            ):
+                checks = source.get("ticket_checks", [])
+                scope = ticket.place_id, ticket.day, ticket.start_time
+                if not any((c["place_id"], c["day"], c["start_time"]) == scope for c in checks):
+                    raise HTTPException(422, "请确认当前行程中的待核对场次")
+                facts = [
+                    f
+                    for f in source.get("research_facts", [])
+                    if (f["place_id"], f["day"], f["field"], f.get("start_time"))
+                    != (*scope[:2], ticket.field, ticket.start_time)
+                ]
+                candidate = {
+                    **{
+                        key: value
+                        for key, value in source.items()
+                        if key not in {"usage", "usage_observation", "api_cost_estimate"}
+                    },
+                    "id": uuid4().hex,
+                    "source_plan_id": source["id"],
+                    "base_version": trip["accepted_version"],
+                    "created_at": datetime.now(UTC).isoformat(),
+                    "planning_run_id": None,
+                    "research_facts": facts + user_fact_entries(ticket, req),
+                    "ticket_checks": [
+                        {**c, "confirmed": True}
+                        if (c["place_id"], c["day"], c["start_time"]) == scope
+                        else c
+                        for c in checks
+                    ],
+                }
+                return await run_in_threadpool(store.add_candidate, candidate)
             if (source["requirements_revision"], source["base_version"]) != (
                 trip["requirements_revision"],
                 trip["accepted_version"],
@@ -547,6 +587,13 @@ def create_app(database: str | None = None, *, require_accounts: bool | None = N
             }
         elif revision:
             raise HTTPException(422, "请指定要修改的原方案")
+        settings = provider_settings()
+        if not map_configured(settings):
+            raise HTTPException(
+                422, "尚未配置AMAP_API_KEY，请先接入真实地图；系统不会输出固定演示行程"
+            )
+        if not settings.configured:
+            raise HTTPException(422, "尚未配置DeepSeek API Key，请在接入设置保存后重试")
         evidence = load_evidence(
             trip.get("research_evidence"), trip["requirements"], trip["requirements_revision"]
         )

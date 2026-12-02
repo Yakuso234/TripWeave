@@ -279,6 +279,55 @@ def ticket_status(itinerary: Itinerary | None):
     return None
 
 
+def ticket_checks(req, draft, data, requests, facts):
+    if not draft:
+        return []
+    required = {
+        (data["constrained_places"][constraint.constraint_id]["id"], window.day)
+        for constraint in req.visit_constraints
+        if constraint.require_ticket_confirmation
+        and constraint.constraint_id in data.get("constrained_places", {})
+        for window in constraint.windows
+    }
+    requested = {
+        need["place_id"]
+        for request in requests
+        for need in request["needs"]
+        if "ticket_availability" in need["fields"]
+    }
+    confirmed = {
+        (f["place_id"], f["day"], f.get("start_time"))
+        for f in facts
+        if f["field"] == "ticket_availability" and f.get("evidence_status") == "user_reported"
+    }
+    requested.update(key[0] for key in confirmed)
+    checks = []
+    for stop in draft.stops:
+        scope = (stop.place_id, stop.day)
+        if stop.kind not in {"activity", "booking"} or (
+            scope not in required and stop.place_id not in requested
+        ):
+            continue
+        sources = {
+            s["url"]: s
+            for f in facts
+            if f["place_id"] == stop.place_id and f["day"] == stop.day and usable_research_fact(f)
+            for s in f.get("sources", [])
+            if s.get("url")
+        }
+        checks.append(
+            {
+                "place_id": stop.place_id,
+                "day": stop.day,
+                "start_time": stop.start_time,
+                "required": scope in required,
+                "confirmed": (*scope, stop.start_time) in confirmed,
+                "sources": list(sources.values())[:3],
+            }
+        )
+    return checks
+
+
 def preference_deviations(req, output, data, maps, metrics=None):
     """Read cached evidence only; never move a stop or fetch more data."""
     if metrics is None:
@@ -876,7 +925,9 @@ def unresolved_critical_facts(
     """A fact for one date cannot silently follow a venue to a different date."""
     fields_by_place = {}
     for need in needs:
-        fields_by_place.setdefault(need["place_id"], set()).update(need["fields"])
+        fields_by_place.setdefault(need["place_id"], set()).update(
+            field for field in need["fields"] if field != "ticket_availability"
+        )
     available = {
         (fact["place_id"], fact["day"], fact["field"])
         for fact in facts
@@ -1121,6 +1172,12 @@ async def run_planning_graph(
                 research_limits=continuation.limits,
                 evidence_results=list(continuation.query_results.values()),
             )
+            if continuation.new_facts and all(
+                f["field"] == "ticket_availability" for f in continuation.new_facts
+            ):
+                initial["evidence_revision_days"] = sorted(
+                    {f["day"] for f in continuation.new_facts}
+                )
         return record(initial)
 
     async def prepare_evidence(_: PlanningState) -> dict:
@@ -1303,12 +1360,30 @@ async def run_planning_graph(
                 return record({"outcome": "incomplete", "error": str(exc)})
         else:
             candidate = output.draft
+        # Record the model's requested ticket checks, but send only facts
+        # that web research can establish to the research node.
+        submitted_needs = output.information_needs
+        web_needs = []
+        for need in submitted_needs:
+            fields = [field for field in need.fields if field != "ticket_availability"]
+            if fields == need.fields:
+                web_needs.append(need)
+            elif fields:
+                web_needs.append(
+                    need.model_copy(
+                        update={
+                            "fields": fields,
+                            "question": "请核对本次日期的"
+                            + "、".join(FIELD_NAMES[field] for field in fields),
+                        }
+                    )
+                )
         request = (
             PlanningInformationRequest(
-                needs=output.information_needs,
-                reason="；".join(n.question for n in output.information_needs)[:500],
+                needs=web_needs,
+                reason="；".join(n.question for n in web_needs)[:500],
             )
-            if output.information_needs
+            if web_needs
             else None
         )
         update = {
@@ -1338,11 +1413,15 @@ async def run_planning_graph(
                     for current in update["issues"]
                 )
             ]
-        if request:
+        if output.information_needs:
+            raw_request = PlanningInformationRequest(
+                needs=output.information_needs,
+                reason="；".join(n.question for n in output.information_needs)[:500],
+            )
             update["research_requests"] = state.get("research_requests", []) + [
-                request.model_dump(mode="json")
+                raw_request.model_dump(mode="json")
             ]
-            if any(n.place_id not in known_places() or n.day > req.days for n in request.needs):
+            if any(n.place_id not in known_places() or n.day > req.days for n in submitted_needs):
                 update.update(
                     outcome="incomplete",
                     error="补查请求包含未核实地点或旅行范围外日期，未执行研究。",
@@ -1846,6 +1925,19 @@ async def run_planning_graph(
         issues = identities or await validate(req, state["candidate"], data, maps)
         critical = unresolved_critical_facts(
             state["candidate"], data.get("critical_needs", []), data.get("planning_facts", [])
+        )
+        critical.extend(
+            {
+                "category": "missing_fact",
+                "code": "ticket_confirmation_required",
+                "day": check["day"],
+                "place_id": check["place_id"],
+                "start_time": check["start_time"],
+                "missing_fields": ["ticket_availability"],
+                "message": f"请先确认第{check['day']}天 {check['start_time']} 拟定场次有票。",
+            }
+            for check in ticket_checks(req, state["candidate"], data, [], state["research_facts"])
+            if check["required"] and not check["confirmed"]
         )
         for issue in critical:
             issue["diagnostics"] = [
@@ -2402,6 +2494,13 @@ async def run_plan(
             "routes": itinerary_routes,
             "route_table": route_rows,
             "ticket_status": ticket_status(measured),
+            "ticket_checks": ticket_checks(
+                req,
+                measured,
+                data,
+                progress.get("research_requests", []),
+                progress.get("research_facts", []),
+            ),
             "daily_metrics": metrics,
             "timing_coverage": {
                 "stop_count": len(measured.stops),
