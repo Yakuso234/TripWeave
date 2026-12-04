@@ -2,7 +2,7 @@
 
 TripWeave 是面向 Agent 应用工程的 v0.2 本地工作台。通过高德 Web 服务获取真实地点和路线，以 LangGraph 编排 DeepSeek 排程、按需事实研究与独立校验。支持账号归属的单城市 1–7 天行程、协作选景、住宿选择、按天修订、资料续跑及历史回看。
 
-**进度更新于 2026-11-28。** 当前代码基线为 `e0f8f01`。自动住宿按相同的返店起点和次晨目的地比较备选酒店，独立校验读取精简证据。页面展示实际查询的交通方式和票务状态，草稿初步检查记录具体错误。发布前通过 519 项 Python 测试和 59 项前端状态测试，4 项 PostgreSQL 集成用例因缺少环境而跳过。 [项目规划与进度](docs/PROJECT_PLAN.md)
+**进度更新于 2026-12-04。** DeepSeek 新规划先由模型选择每日站点和停留，再由程序查必要路线、同锚点住宿对照及关键资料，最后由模型排具体时刻。已有候选的修订和补资料续跑沿用保存的草稿。 [项目规划与进度](docs/PROJECT_PLAN.md) · [执行流程](docs/CORE_FLOW.md) · [三次真实对照](docs/evaluations/EVIDENCE_FIRST_20261204.md)
 
 **最新真实续跑。** 同一历史用例在约 266 秒内通过程序硬校验，选择的酒店两段接驳合计 60 分钟。最终复核发现一处无来源的地铁耗时，候选保持待用户决策。之前两轮同用例已分别通过独立校验。后续补回餐厅评分的修正有离线回归。 [实测和验收记录](docs/evaluations/V02_QA.md#2026-11-23-酒店补查与精简校验的单轮真实续跑)
 
@@ -32,6 +32,7 @@ uv --cache-dir .runtime/uv-cache sync --locked
 | `AMAP_API_KEY` | 所有规划必需；高德 **Web 服务** Key，需具有 POI 搜索及路线权限 |
 | `DEEPSEEK_API_KEY` | DeepSeek 模式必需；可在本机接入设置或 `.env` 配置 |
 | `LLM_BASE_URL` / `LLM_MODEL` | 默认 DeepSeek 官方地址与 `deepseek-flash`；模型别名可修改 |
+| `TRIPWEAVE_EVIDENCE_FIRST` | 默认 `true`，DeepSeek 新规划先查证据再排时刻；设为 `false` 可复跑草稿优先对照 |
 | `TRIPWEAVE_PLANNER_EFFORT` / `TRIPWEAVE_RESEARCH_EFFORT` / `TRIPWEAVE_REVIEWER_EFFORT` | 三角色均开启思考，默认三类角色均为 `high`；可选 `low/high/max` |
 | `TRIPWEAVE_DATABASE` | 默认 `.runtime/tripweave.sqlite3`，本地无需额外数据库服务 |
 | `DATABASE_URL` | 可选 PostgreSQL 连接串，优先于本地路径；详见部署说明 |
@@ -62,7 +63,8 @@ uv --cache-dir .runtime/uv-cache sync --locked
 
 ```text
 偏好／选景快照 → 硬要求与关键地点预检
-  → 排程 Agent 提交草稿与查询清单 → 保存草稿 → 程序执行地图清单
+  → 模型定站序与停留 → 程序查关键路线和资料 → 模型排具体时刻 → 保存草稿
+  → 程序核对草稿、处理新增查询
       ├─ 关键事实缺口 → 研究 Agent → 回排程或请用户补充
       ├─ 新证据影响安排 → 回排程，范围明确时按天修订
       └─ 其余 → 程序全程检查 → 独立校验初审

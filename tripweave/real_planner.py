@@ -30,6 +30,7 @@ from .draft_contracts import (
     DraftPatchError,
     DraftProposal,
     ScopedRevision,
+    SkeletonProposal,
     apply_itinerary_patch,
     check_draft_identity,
     hotel_revision_days,
@@ -47,7 +48,7 @@ from .planning_contracts import (
     validate_research_facts,
     validate_visit_constraints,
 )
-from .planning_prompts import planner_instructions
+from .planning_prompts import SKELETON_INSTRUCTIONS, TIMED_DRAFT_EVIDENCE, planner_instructions
 from .planning_research import research_limit, research_missing_information
 from .planning_review import (
     ReviewContractError,
@@ -854,6 +855,8 @@ async def schedule(req: Requirements, data: dict, maps: MapClient) -> Itinerary:
 
 class PlanningState(TypedDict, total=False):
     candidate: Itinerary
+    skeleton: SkeletonProposal
+    planning_protocol: str
     issues: list[dict]
     messages: list[ModelMessage]
     attempts: int
@@ -1107,7 +1110,7 @@ async def run_planning_graph(
         }
 
     async def save_draft(state, phase):
-        if on_draft:
+        if on_draft and state.get("candidate"):
             await on_draft(
                 {
                     "draft": state["candidate"].model_dump(mode="json"),
@@ -1232,12 +1235,95 @@ async def run_planning_graph(
             trace.append({"event": "hard_conflict", "detail": "已核实地点对应的固定要求互斥"})
         return record({"issues": issues, "outcome": "needs_user_decision" if issues else None})
 
+    async def propose_skeleton(_: PlanningState) -> dict:
+        record({"planning_protocol": "evidence_first"})
+        issues = []
+        for _attempt in range(2):
+            if settings.max_requests is not None and usage.requests >= settings.max_requests:
+                break
+            trace.append({"event": "agent", "role": "planner", "phase": "skeleton"})
+            prompt = {
+                "task": "skeleton",
+                "requirements": {**req.model_dump(mode="json"), "hotel_nights": req.hotel_nights},
+                "queried_data": packet_context(model_context(data)),
+                "known_places": packet_context(list(known_places().values())),
+                "validation_issues": issues,
+            }
+            with recorder.stage("skeleton") if recorder else nullcontext():
+                response = await agent.run(
+                    json.dumps(prompt, ensure_ascii=False),
+                    instructions=SKELETON_INSTRUCTIONS,
+                    output_type=ToolOutput(SkeletonProposal, name="plan_skeleton", strict=False),
+                    usage=usage,
+                    usage_limits=UsageLimits(request_limit=settings.max_requests),
+                    model_settings=settings.generation_settings("planner"),
+                )
+            skeleton = response.output
+            issues = check_draft_identity(req, skeleton, known_places(), data["hotels"])
+            visits = [stop for stop in skeleton.stops if stop.kind in {"activity", "booking"}]
+            positions = {(stop.place_id, stop.day) for stop in visits}
+            required = {place["id"] for place in data["must_visit"]}
+            missing = required - {stop.place_id for stop in visits}
+            for place_id in sorted(missing):
+                issues.append(
+                    {"code": "must_visit", "place_id": place_id, "message": "骨架遗漏必去"}
+                )
+            for constraint in req.visit_constraints:
+                place_id = data["constrained_places"][constraint.constraint_id]["id"]
+                if not any(
+                    stop.place_id == place_id
+                    and stop.duration_minutes >= constraint.min_duration_minutes
+                    and any(
+                        window.day == stop.day
+                        and stop.duration_minutes
+                        <= minutes(window.end_time) - minutes(window.start_time)
+                        for window in constraint.windows
+                    )
+                    and (not constraint.fixed or stop.kind == "booking")
+                    for stop in visits
+                ):
+                    issues.append(
+                        {
+                            "code": "visit_window",
+                            "place_id": place_id,
+                            "message": "保留必去日期和停留下限",
+                        }
+                    )
+            booking = data["booking"]
+            if booking and not any(
+                stop.place_id == booking["id"]
+                and stop.day == req.booking_day
+                and stop.kind == "booking"
+                for stop in visits
+            ):
+                issues.append(
+                    {"code": "booking", "message": "骨架必须保留用户指定的预约地点和日期"}
+                )
+            if any(
+                (stop := next((s for s in reversed(skeleton.stops) if s.day == day), None)) is None
+                or stop.kind != "hotel"
+                for day in range(1, req.hotel_nights + 1)
+            ):
+                issues.append({"code": "hotel_return", "message": "每个过夜日必须以所选酒店收尾"})
+            if any(
+                (need.place_id, need.day) not in positions for need in skeleton.information_needs
+            ):
+                issues.append(
+                    {"code": "invalid_research_scope", "message": "只查骨架中的景点或预约"}
+                )
+            if not issues:
+                return record({"skeleton": skeleton, "planning_protocol": "evidence_first"})
+        return record(
+            {"issues": issues, "outcome": "incomplete", "error": "未取得满足已知要求的行程骨架。"}
+        )
+
     async def propose(state: PlanningState) -> dict:
         if settings.max_requests is not None and usage.requests >= settings.max_requests:
             return record(
                 {"outcome": "incomplete", "error": "模型轮次预算已用完，已保留当前草稿与证据。"}
             )
         phase = "first_draft" if not state.get("candidate") else "revision"
+        skeleton = state.get("skeleton") if phase == "first_draft" else None
         prompt = {
             "task": phase,
             "requirements": {**req.model_dump(mode="json"), "hotel_nights": req.hotel_nights},
@@ -1268,6 +1354,15 @@ async def run_planning_graph(
                 "检查已知硬要求、地点身份、日期和基础时间结构后提交；"
                 "不为软目标小幅偏离反复优化，说明简短。"
             )
+            if skeleton:
+                prompt.update(
+                    skeleton=skeleton.model_dump(
+                        mode="json", exclude={"query_requests", "information_needs"}
+                    ),
+                    skeleton_routes=route_table(req, skeleton, data["origin"]["id"], maps.cache),
+                    hotel_comparisons=hotel_comparisons(req, skeleton, data["hotels"], maps.cache),
+                    instruction="依据已查的路线和资料，提交第一份带具体时刻的完整行程。",
+                )
         elif continuation:
             prompt["instruction"] += (
                 "从当前候选草稿接续。planning_facts中user_reported是用户对指定地点及日期提供的资料，"
@@ -1338,7 +1433,8 @@ async def run_planning_graph(
             with recorder.stage(phase) if recorder else nullcontext():
                 response = await agent.run(
                     json.dumps(prompt, ensure_ascii=False),
-                    instructions=planner_instructions(phase, scoped=bool(days)),
+                    instructions=planner_instructions(phase, scoped=bool(days))
+                    + (TIMED_DRAFT_EVIDENCE if skeleton else ""),
                     output_type=ToolOutput(
                         ScopedRevision if days else DraftProposal,
                         name="draft_proposal",
@@ -1508,6 +1604,90 @@ async def run_planning_graph(
                 days.add(day)
         return routes, sorted(days)
 
+    async def compare_automatic_hotels(draft, phase, result):
+        if not (req.pace == "relaxed" or req.max_transport_minutes is not None):
+            return
+        if required_routes(draft)[0]:
+            return
+        # Mixed route lookup may consume a walking and a transit call.
+        route_call_bound = 2 if req.transport == "mixed" else 1
+        shortlist = hotel_shortlist(
+            req,
+            draft,
+            data["hotels"],
+            known_places(),
+            maps.cache,
+            max_queries=min(
+                MAX_BATCH_QUERIES, max(0, maps.max_calls - maps.calls) // route_call_bound
+            ),
+            min_leg_minutes=30,
+        )
+        if shortlist is None:
+            return
+        anchors, hotel_ids, queries = shortlist
+        if anchors in compared_hotel_anchors:
+            return
+        compared_hotel_anchors.add(anchors)
+        if queries:
+            coverage = await executor.execute(queries, phase=phase, model_round=usage.requests)
+            result["results"].extend(
+                {**item, "requested_by": "hotel_shortlist"} for item in coverage["results"]
+            )
+            result["new_information"] |= coverage["new_information"]
+        trace.append(
+            {
+                "event": "hotel_shortlist",
+                "model_round": usage.requests,
+                "hotel_ids": list(hotel_ids),
+                "query_count": len(queries),
+                "detail": f"按相同晚间及次晨地点对照{len(hotel_ids)}家备选住宿，补查{len(queries)}条路线。",
+            }
+        )
+
+    async def collect_skeleton_evidence(state: PlanningState) -> dict:
+        skeleton = state["skeleton"]
+        phase = "skeleton_evidence"
+        routes, _ = required_routes(skeleton)
+        queries = list({query_key(q): q for q in routes}.values())
+        results = []
+        for offset in range(0, len(queries), MAX_BATCH_QUERIES):
+            batch = await executor.execute(
+                queries[offset : offset + MAX_BATCH_QUERIES],
+                phase=phase,
+                model_round=usage.requests,
+            )
+            results.extend(batch["results"])
+            record({"query_log": results.copy(), "evidence_results": results.copy()})
+        additional = await executor.execute(
+            skeleton.query_requests, phase=phase, model_round=usage.requests
+        )
+        results.extend(additional["results"])
+        await compare_automatic_hotels(
+            skeleton, phase, {"results": results, "new_information": False}
+        )
+        raw_request = None
+        research_needs = []
+        if skeleton.information_needs:
+            raw_request = PlanningInformationRequest(
+                needs=skeleton.information_needs, reason="定时前核实骨架的营业和预约条件"
+            )
+            for need in raw_request.needs:
+                fields = [field for field in need.fields if field != "ticket_availability"]
+                if fields:
+                    research_needs.append(need.model_copy(update={"fields": fields}))
+        return record(
+            {
+                "query_log": results,
+                "evidence_results": results,
+                "research_requests": [raw_request.model_dump(mode="json")] if raw_request else [],
+                "information_request": PlanningInformationRequest(
+                    needs=research_needs, reason=raw_request.reason
+                )
+                if research_needs
+                else None,
+            }
+        )
+
     async def collect_queries(state):
         revision = (previous_plan or {}).get("revision_request", "")
         executor.allow_query_names(
@@ -1570,46 +1750,8 @@ async def run_planning_graph(
                 phase=state["planning_phase"],
                 model_round=usage.requests,
             )
-            if (
-                (req.pace == "relaxed" or req.max_transport_minutes is not None)
-                and not state.get("information_request")
-                and not required_routes(draft)[0]
-            ):
-                # Mixed route lookup may consume a walking and a transit call.
-                route_call_bound = 2 if req.transport == "mixed" else 1
-                shortlist = hotel_shortlist(
-                    req,
-                    draft,
-                    data["hotels"],
-                    known_places(),
-                    maps.cache,
-                    max_queries=min(
-                        MAX_BATCH_QUERIES, max(0, maps.max_calls - maps.calls) // route_call_bound
-                    ),
-                    min_leg_minutes=30,
-                )
-                if shortlist is not None:
-                    anchors, hotel_ids, queries = shortlist
-                    if anchors not in compared_hotel_anchors:
-                        compared_hotel_anchors.add(anchors)
-                        if queries:
-                            coverage = await executor.execute(
-                                queries, phase=state["planning_phase"], model_round=usage.requests
-                            )
-                            result["results"].extend(
-                                {**item, "requested_by": "hotel_shortlist"}
-                                for item in coverage["results"]
-                            )
-                            result["new_information"] |= coverage["new_information"]
-                        trace.append(
-                            {
-                                "event": "hotel_shortlist",
-                                "model_round": usage.requests,
-                                "hotel_ids": list(hotel_ids),
-                                "query_count": len(queries),
-                                "detail": f"按相同晚间及次晨地点对照{len(hotel_ids)}家备选住宿，补查{len(queries)}条路线。",
-                            }
-                        )
+            if not state.get("information_request"):
+                await compare_automatic_hotels(draft, state["planning_phase"], result)
         results = result["results"]
         log = state.get("query_log", []) + results
         missing, missing_days = ([], []) if light_issues else required_routes(draft)
@@ -2165,7 +2307,13 @@ async def run_planning_graph(
         return END if state.get("outcome") else "prepare_evidence"
 
     def after_prepare(state):
-        return END if state.get("outcome") else "propose"
+        if state.get("outcome"):
+            return END
+        return (
+            "propose_skeleton"
+            if settings.evidence_first and not (continuation or previous_plan)
+            else "propose"
+        )
 
     def after_proposal(state):
         if state.get("outcome"):
@@ -2200,6 +2348,8 @@ async def run_planning_graph(
     graph = StateGraph(PlanningState)
     graph.add_node("preflight", preflight)
     graph.add_node("prepare_evidence", prepare_evidence)
+    graph.add_node("propose_skeleton", propose_skeleton)
+    graph.add_node("collect_skeleton_evidence", collect_skeleton_evidence)
     graph.add_node("propose", propose)
     graph.add_node("collect_queries", collect_queries)
     graph.add_node("research_information", research_information)
@@ -2210,6 +2360,14 @@ async def run_planning_graph(
     graph.add_edge(START, "preflight")
     graph.add_conditional_edges("preflight", after_preflight)
     graph.add_conditional_edges("prepare_evidence", after_prepare)
+    graph.add_conditional_edges(
+        "propose_skeleton",
+        lambda state: END if state.get("outcome") else "collect_skeleton_evidence",
+    )
+    graph.add_conditional_edges(
+        "collect_skeleton_evidence",
+        lambda state: "research_information" if state.get("information_request") else "propose",
+    )
     graph.add_conditional_edges("propose", after_proposal)
     graph.add_conditional_edges("collect_queries", after_queries)
     graph.add_conditional_edges("research_information", after_research)
@@ -2454,7 +2612,7 @@ async def run_plan(
             else None,
             "research_facts": progress.get("research_facts", []),
             "research_sources": progress.get("research_sources", []),
-            "planning_protocol": "draft_first",
+            "planning_protocol": progress.get("planning_protocol", "draft_first"),
             "query_log": progress.get("query_log", []),
             **(
                 {

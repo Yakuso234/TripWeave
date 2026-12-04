@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     amap_api_key: SecretStr | None = None
     base_url: str = Field(default="https://api.deepseek.com", validation_alias="LLM_BASE_URL")
     model: str = Field(default="deepseek-flash", validation_alias="LLM_MODEL")
+    evidence_first: bool = Field(default=True, validation_alias="TRIPWEAVE_EVIDENCE_FIRST")
     planner_effort: Literal["low", "high", "max"] = Field(
         default="high", validation_alias="TRIPWEAVE_PLANNER_EFFORT"
     )

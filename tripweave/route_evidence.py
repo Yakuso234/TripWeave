@@ -3,10 +3,11 @@
 from math import isfinite
 
 from .domain import Itinerary, Requirements, RestPeriod, Stop, minutes
+from .draft_contracts import SkeletonProposal
 from .maps import cached_route, distance
 
 
-def planned_legs(req: Requirements, draft: Itinerary, origin_id: str):
+def planned_legs(req: Requirements, draft: Itinerary | SkeletonProposal, origin_id: str):
     for day in range(1, req.days + 1):
         previous_id = draft.hotel_id if 2 <= day <= req.hotel_nights + 1 else origin_id
         previous = None
@@ -54,14 +55,16 @@ def remaining_buffer(
     return start - departure - travel_minutes - after, "scheduled"
 
 
-def route_table(req: Requirements, draft: Itinerary, origin_id: str, cache: dict) -> list[dict]:
+def route_table(
+    req: Requirements, draft: Itinerary | SkeletonProposal, origin_id: str, cache: dict
+) -> list[dict]:
     rows = []
     for day, number, previous_id, previous, stop in planned_legs(req, draft, origin_id):
         leg = cached_route(cache, previous_id, stop.place_id, req.transport)
         same_place = previous_id == stop.place_id
         duration = 0 if same_place else leg["duration_minutes"] if leg is not None else None
         buffer, basis = (None, None)
-        if not same_place and duration is not None:
+        if isinstance(draft, Itinerary) and not same_place and duration is not None:
             buffer, basis = remaining_buffer(req, previous, stop, duration)
         rows.append(
             {
@@ -82,7 +85,9 @@ def route_table(req: Requirements, draft: Itinerary, origin_id: str, cache: dict
     return rows
 
 
-def _hotel_anchors(req: Requirements, draft: Itinerary) -> tuple[tuple[int, str, bool], ...]:
+def _hotel_anchors(
+    req: Requirements, draft: Itinerary | SkeletonProposal
+) -> tuple[tuple[int, str, bool], ...]:
     if not req.hotel_nights or req.hotel_id or not draft.hotel_id:
         return ()
 
@@ -133,7 +138,7 @@ def _hotel_minutes(anchors, hotel_id, cache, transport) -> list[int] | None:
 
 def hotel_shortlist(
     req: Requirements,
-    draft: Itinerary,
+    draft: Itinerary | SkeletonProposal,
     hotels: list[dict],
     places: dict,
     cache: dict,
@@ -184,7 +189,9 @@ def hotel_shortlist(
     return (req.transport, anchors), tuple(shortlisted), list(missing.values())
 
 
-def hotel_comparisons(req: Requirements, draft: Itinerary, hotels: list[dict], cache: dict):
+def hotel_comparisons(
+    req: Requirements, draft: Itinerary | SkeletonProposal, hotels: list[dict], cache: dict
+):
     """Compare the same evening and morning anchors for all affected days."""
     anchors = _hotel_anchors(req, draft)
     if not anchors:

@@ -65,6 +65,21 @@ class DraftProposal(EvidenceRequests):
     draft: Itinerary
 
 
+class SkeletonStop(Contract):
+    day: int = Field(ge=1, le=7)
+    place_id: PlaceId
+    kind: Literal["activity", "booking", "meal", "hotel"]
+    duration_minutes: int = Field(ge=1, le=1439, description="拟停留时长，不含交通和休息")
+    rationale: Reason = Field(description="选择该站的理由或关于体验、正餐与休息的安排")
+
+
+class SkeletonProposal(Contract):
+    hotel_id: PlaceId | None = None
+    stops: list[SkeletonStop] = Field(min_length=1, max_length=56)
+    query_requests: list[QueryRequest] = Field(max_length=24)
+    information_needs: list[PlanningNeed] = Field(max_length=5)
+
+
 class DayReplacement(Contract):
     day: int = Field(ge=1, le=7)
     stops: list[Stop] = Field(
@@ -277,7 +292,7 @@ def packet_context(value):
 
 def check_draft_identity(
     req: Requirements,
-    draft: Itinerary,
+    draft: Itinerary | SkeletonProposal,
     places: Mapping | Iterable,
     hotels: Mapping | Iterable,
 ) -> list[dict]:
@@ -319,7 +334,7 @@ def check_draft_identity(
             fail("identity", "草稿使用了未经查询的地点ID。", **position)
         if stop.kind == "hotel" and stop.place_id != draft.hotel_id:
             fail("hotel_identity", "住宿站点必须对应草稿所选酒店。", **position)
-        if stop.end_time <= stop.start_time:
+        if isinstance(stop, Stop) and stop.end_time <= stop.start_time:
             fail(
                 "time",
                 "站点结束必须晚于开始。",
