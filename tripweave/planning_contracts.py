@@ -72,6 +72,11 @@ class PlanningNeed(Contract):
         min_length=1, max_length=300, description="用于网页检索的具体场馆问题，省略个人信息"
     )
     source_url: Annotated[str, Field(max_length=2048)] | None = None
+    defer_opening_to_user: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="可选景点的开放时间交用户确认时填true；仍须在fields填写opening_hours",
+    )
 
     @field_validator("fields", mode="before")
     @classmethod

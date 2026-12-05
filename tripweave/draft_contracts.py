@@ -11,7 +11,7 @@ from unicodedata import normalize
 
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError, model_validator
 
-from .domain import Itinerary, Requirements, Stop
+from .domain import Itinerary, Requirements, Stop, StopKind
 from .maps import transport_allowed
 from .planning_contracts import Contract, PlaceId, PlanningNeed, ResearchField
 
@@ -35,6 +35,16 @@ class RestaurantQuery(Contract):
         exclude_if=lambda value: value is None,
         description="仅当餐厅结果决定能否满足当前明确用餐要求时填写；普通备选建议留空",
     )
+    meal_day: int | None = Field(default=None, ge=1, le=7, exclude_if=lambda value: value is None)
+    meal_period: Literal["breakfast", "lunch", "dinner"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def paired_meal_target(self):
+        if (self.meal_day is None) != (self.meal_period is None):
+            raise ValueError("meal_day和meal_period须一起填写")
+        return self
 
 
 class PlaceQuery(Contract):
@@ -68,7 +78,7 @@ class DraftProposal(EvidenceRequests):
 class SkeletonStop(Contract):
     day: int = Field(ge=1, le=7)
     place_id: PlaceId
-    kind: Literal["activity", "booking", "meal", "hotel"]
+    kind: StopKind
     duration_minutes: int = Field(ge=1, le=1439, description="拟停留时长，不含交通和休息")
     rationale: Reason = Field(description="选择该站的理由或关于体验、正餐与休息的安排")
 
@@ -349,4 +359,38 @@ def check_draft_identity(
                 f"草稿遗漏第{day}天，请补齐该天的安排。用餐或住宿也可作为站点。",
                 day=day,
             )
+    stored = {}
+    ordered = sorted(draft.stops, key=lambda stop: stop.day)
+    for index, stop in enumerate(ordered):
+        if stop.kind == "luggage_dropoff":
+            if stop.place_id in stored:
+                fail(
+                    "luggage_double_dropoff",
+                    "同一地点的行李尚未取回，请核对重复寄存。",
+                    day=stop.day,
+                )
+            else:
+                stored[stop.place_id] = stop.day
+        elif stop.kind == "luggage_pickup":
+            if stop.place_id not in stored:
+                fail("luggage_pickup_without_dropoff", "取行李前须有同地点的寄存站。", day=stop.day)
+            else:
+                del stored[stop.place_id]
+        elif stop.kind == "departure":
+            if index != len(ordered) - 1:
+                fail("departure_order", "离城车站或机场须是最终站。", day=stop.day)
+            if stored:
+                fail(
+                    "luggage_before_departure",
+                    "前往离城车站或机场前须先取回已寄存的行李。",
+                    day=stop.day,
+                    place_ids=sorted(stored),
+                )
+    for place_id in stored:
+        fail(
+            "luggage_uncollected",
+            "行程结束前须安排取回寄存的行李。",
+            day=req.days,
+            place_id=place_id,
+        )
     return issues

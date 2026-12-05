@@ -196,13 +196,17 @@ function dateFor(day, req = S.draft) {
   date.setUTCDate(date.getUTCDate() + day - 1);
   return date.toLocaleDateString('zh-CN', {timeZone:'Asia/Shanghai', month:'long', day:'numeric'});
 }
+const STOP_KIND_LABELS = {activity:'城市体验',booking:'固定预约',meal:'用餐建议',hotel:'住宿安排',
+  luggage_dropoff:'寄存行李',luggage_pickup:'取行李',departure:'离城'};
 function stopHeading(stop, place) {
   if (!place.name) return '未核实地点 · ' + stop.place_id;
   if (stop.kind === 'meal') {
     return String(place.type || '').startsWith('餐饮')
       ? '用餐 · ' + place.name : place.name + '附近 · 自选用餐';
   }
-  return ({booking:'固定预约 · ', hotel:'住宿 · '}[stop.kind] || '') + place.name;
+  const action = {booking:'固定预约',hotel:'住宿',luggage_dropoff:'寄存行李',luggage_pickup:'取行李',
+    departure:'离城'}[stop.kind];
+  return action ? action + ' · ' + place.name : place.name;
 }
 function displayTime(value) {
   const date = new Date(value);
@@ -453,7 +457,7 @@ function reviewPanel(plan) {
   const draftDetails = (draft, title) => {
     if (!draft?.stops?.length) return '';
     const days = [...new Set(draft.stops.map(stop => stop.day))];
-    return `<details class="review-draft"><summary>${title}</summary><p>${esc(draft.summary)}</p><p class="small muted">以下为未通过完整流程的草稿，仅供核对，不能直接接受。</p>${days.map(day => `<section><h3>第 ${esc(day)} 天</h3><ol>${draft.stops.filter(stop => stop.day === day).map((stop,index) => `<li><strong>第 ${index+1} 站 · ${esc(stop.start_time)}–${esc(stop.end_time)} · ${esc(places.get(stop.place_id) || stop.place_id)}</strong><span class="small">${esc(({activity:'城市体验',booking:'固定预约',meal:'用餐建议',hotel:'住宿安排'})[stop.kind] || stop.kind)}</span><p>${esc(stop.reason)}</p>${transferSummary(stop)}</li>`).join('')}</ol></section>`).join('')}</details>`;
+    return `<details class="review-draft"><summary>${title}</summary><p>${esc(draft.summary)}</p><p class="small muted">以下为未通过完整流程的草稿，仅供核对，不能直接接受。</p>${days.map(day => `<section><h3>第 ${esc(day)} 天</h3><ol>${draft.stops.filter(stop => stop.day === day).map((stop,index) => `<li><strong>第 ${index+1} 站 · ${esc(stop.start_time)}–${esc(stop.end_time)} · ${esc(places.get(stop.place_id) || stop.place_id)}</strong><span class="small">${esc(STOP_KIND_LABELS[stop.kind] || stop.kind)}</span><p>${esc(stop.reason)}</p>${transferSummary(stop)}</li>`).join('')}</ol></section>`).join('')}</details>`;
   };
   const effort = plan.thinking_configuration?.reviewer?.effort;
   const stage = ({initial_review:'首次校验',planner_response:'规划回应',final_review:'校验复核'})[review.pending_stage];
@@ -619,7 +623,9 @@ function timelineStop(plan, stops, day, index) {
   const route = evidence ? routeEvidenceSummary(evidence) : leg
     ? `<div class="leg">↗ 从上一站${esc(leg.mode)}约${esc(leg.duration_minutes)}分钟${leg.distance_meters?' · '+(leg.distance_meters/1000).toFixed(1)+'公里':''} · ${esc(leg.source)}</div>`
     : '';
-  const kind = ({activity:'城市体验',booking:'固定预约',meal:'用餐建议',hotel:'住宿安排'})[stop.kind] || '活动';
+  const kind = STOP_KIND_LABELS[stop.kind] || '活动';
+  const openingPending = stop.kind === 'activity' && plan.opening_checks?.some(check =>
+    check.day === day && check.place_id === stop.place_id && check.status === 'awaiting_user_confirmation');
   const ticket = ['activity','booking'].includes(stop.kind) && plan.ticket_checks?.find(check =>
     check.day === day && check.place_id === stop.place_id && check.start_time === stop.start_time);
   const ticketActions = ticket && !ticket.confirmed && !stalePlan(plan) && plan.mode === 'deepseek'
@@ -630,6 +636,7 @@ function timelineStop(plan, stops, day, index) {
     .map(source => `<a href="${esc(source.url)}" target="_blank" rel="noopener noreferrer">${esc(source.title || '资料来源')}</a>`).join(' · ');
   return `<article class="stop"><div class="stop-time">${esc(stop.start_time)}<small>至 ${esc(stop.end_time)}</small></div>
     <div>${transferSummary(stop)}${tag(kind)}<h3>${esc(stopHeading(stop,place))}</h3>${route}
+    ${openingPending ? '<p class="small"><strong>开放时间待确认</strong> · 出发前请核对当天开放时间</p>' : ''}
     ${ticket ? `<p class="small"><strong>${ticket.confirmed ? '你已确认该场次有票' : '出发前确认该场次余票'}</strong>${ticketSources ? ' · '+ticketSources : ''}</p>${ticketActions}` : ''}
     <p>安排建议：${esc(stop.reason)}</p><div class="stop-meta">${esc(place.address||'')} · ${esc(place.source||'来源待确认')}</div></div></article>`;
 }
@@ -646,7 +653,9 @@ function queryRecords(items, places) {
     const cacheHit=item.cache_hit || result.cache_hit;
     const resultLabel=(cacheHit ? '复用已查结果 · ' : '')+(({ok:'已返回',success:'已返回',cached:'复用已查结果',error:'查询失败',invalid:'参数无效',budget_exhausted:'额度不足，未执行',duplicate:'复用已有结果',not_executed:'未执行'})[status] || status);
     const phase=({skeleton_evidence:'定时前核实',first_draft:'首稿',revision:'修订',review_revision:'协商修订',evidence:'核实资料'})[item.phase] || '';
-    const callInfo=[item.model_round != null ? '模型第 '+item.model_round+' 轮' : '',phase,item.elapsed_ms != null ? item.elapsed_ms+'毫秒' : ''].filter(Boolean).join(' · ');
+    const mealPeriod=({breakfast:'早餐',lunch:'午餐',dinner:'晚餐'})[query.meal_period];
+    const mealTarget=query.meal_day && mealPeriod ? '第 '+query.meal_day+' 天'+mealPeriod : '';
+    const callInfo=[mealTarget,item.model_round != null ? '模型第 '+item.model_round+' 轮' : '',phase,item.elapsed_ms != null ? item.elapsed_ms+'毫秒' : ''].filter(Boolean).join(' · ');
     const error=result.error?.message || result.error?.code || result.error || item.error?.message || item.error;
     const options = result.data || item.data;
     const modes = kind === 'route' ? checkedRouteModes(options) : '';

@@ -1101,6 +1101,31 @@ test('the route table provides route status independently of legacy route rows a
 });
 
 
+test('retrieval, departure, and a scoped meal search have descriptive labels', () => {
+  const h=harness();
+  const candidate=h.S.candidate;
+  candidate.planning_protocol='evidence_first';
+  const first=candidate.itinerary.stops[0];
+  candidate.itinerary.stops.push({...first,kind:'luggage_pickup',start_time:'15:00',end_time:'15:15'});
+  candidate.itinerary.stops.push({...first,kind:'departure',start_time:'16:00',end_time:'16:30'});
+  candidate.query_log=[{query:{kind:'nearby_restaurants',place_id:first.place_id,meal_day:1,meal_period:'lunch'},status:'ok'}];
+  const html=h.itinerary();
+  assert.match(html,/取行李 · /);
+  assert.match(html,/离城 · /);
+  assert.match(html,/第 1 天午餐/);
+});
+
+test('opening-hours confirmation is visible on the matching day and does not block acceptance', () => {
+  const h=harness();
+  const candidate=h.S.candidate;
+  const stop=candidate.itinerary.stops[0];
+  candidate.opening_checks=[{day:stop.day,place_id:stop.place_id,status:'awaiting_user_confirmation'}];
+  assert.match(h.itinerary(),/开放时间待确认/);
+  assert.equal(h.canAccept(),true);
+  candidate.opening_checks[0].day=stop.day+1;
+  assert.doesNotMatch(h.itinerary(),/开放时间待确认/);
+});
+
 test('unverified ticket status remains distinct from user-supplied reservation facts', () => {
   const h=harness();
   const candidate=h.S.candidate;

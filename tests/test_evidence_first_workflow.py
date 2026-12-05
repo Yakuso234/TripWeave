@@ -4,7 +4,7 @@ import json
 
 import httpx2
 import pytest
-from draft_helpers import packet, reply
+from draft_helpers import packet, phase_packet, reply
 from test_planning_research import fact, sources
 from test_planning_workflow import gap, itinerary, map_response, requirements, search_plan_reply
 from test_real_planner import configured
@@ -29,8 +29,146 @@ def skeleton(*, place_id="p0", needs=None):
     }
 
 
-@pytest.mark.parametrize("opening_status", [None, "found", "unknown"])
-async def test_timed_draft_receives_routes_and_requested_facts_upfront(monkeypatch, opening_status):
+def skeleton_for(plan):
+    return {
+        **skeleton(),
+        "stops": [
+            {
+                **{key: stop[key] for key in ("day", "place_id", "kind")},
+                "duration_minutes": 10,
+                "rationale": stop["reason"],
+            }
+            for stop in plan["stops"]
+        ],
+    }
+
+
+async def test_restaurant_search_center_can_differ_from_meal_and_revise_only_target_day(monkeypatch):
+    monkeypatch.delenv("TRIPWEAVE_EVIDENCE_FIRST")
+    plan = itinerary(days=2)
+    plan["stops"].append(
+        {
+            "day": 2,
+            "place_id": "p2",
+            "kind": "meal",
+            "start_time": "12:00",
+            "end_time": "13:00",
+            "reason": "原午餐安排",
+        }
+    )
+    query = {
+        "kind": "nearby_restaurants",
+        "place_id": "p1",
+        "reason": "找附近正餐",
+        "meal_period": "lunch",
+    }
+    revisions, lookups = [], []
+
+    def provider(request):
+        if request.url.host != "api.deepseek.com":
+            if request.url.path.endswith("/place/around"):
+                lookups.append(request)
+            return map_response(request)
+        body = json.loads(request.content)
+        tool = body["tools"][0]["function"]["name"]
+        prompt = json.loads(body["messages"][-1]["content"])
+        if tool == "plan_skeleton":
+            return reply(tool, {**skeleton_for(plan), "query_requests": [{**query, "meal_day": 1}]})
+        if tool == "draft_proposal" and prompt["task"] == "first_draft":
+            return reply(
+                tool,
+                packet(plan, queries=[{**query, "meal_day": 2, "purpose": "required_for_plan"}]),
+            )
+        if tool == "draft_proposal":
+            revisions.append(prompt["revision_days"])
+            result = next(
+                entry
+                for entry in prompt["evidence_results"]
+                if entry["query"]["kind"] == "nearby_restaurants"
+            )
+            assert result["query"]["meal_day"] == 2 and result["query"]["meal_period"] == "lunch"
+            assert result["cache_hit"] is True, result
+            return reply(tool, phase_packet(prompt, plan, queries=[]))
+        assert tool == "review_report"
+        assert any(item.get("meal_day") == 2 for item in prompt["meal_query_results"])
+        return reply(tool, {"summary": "合成校验通过", "suggestions": []})
+
+    result = await run_plan(
+        requirements(days=2), "deepseek", configured(), transport=httpx2.MockTransport(provider)
+    )
+    assert result["outcome"] == "ready", result
+    assert revisions == [[2]]
+    assert len(lookups) == 1
+
+
+async def test_luggage_collection_and_station_are_checked_as_route_stops(monkeypatch):
+    monkeypatch.delenv("TRIPWEAVE_EVIDENCE_FIRST")
+    plan = itinerary()
+    dropoff = {
+        "day": 1,
+        "place_id": "p1",
+        "kind": "luggage_dropoff",
+        "start_time": "09:30",
+        "end_time": "09:40",
+        "reason": "寄存",
+    }
+    pickup = {
+        **dropoff,
+        "kind": "luggage_pickup",
+        "start_time": "11:30",
+        "end_time": "11:40",
+        "reason": "取行李",
+    }
+    departure = {
+        **dropoff,
+        "place_id": "o",
+        "kind": "departure",
+        "start_time": "12:00",
+        "end_time": "12:30",
+        "reason": "到离城车站",
+    }
+    plan["stops"] = [dropoff, *plan["stops"], pickup, departure]
+
+    def provider(request):
+        if request.url.host != "api.deepseek.com":
+            return map_response(request)
+        tool = json.loads(request.content)["tools"][0]["function"]["name"]
+        if tool == "plan_skeleton":
+            return reply(tool, skeleton_for(plan))
+        if tool == "draft_proposal":
+            return reply(tool, packet(plan, queries=[]))
+        assert tool == "review_report"
+        return reply(tool, {"summary": "合成校验通过", "suggestions": []})
+
+    result = await run_plan(
+        requirements(), "deepseek", configured(), transport=httpx2.MockTransport(provider)
+    )
+    assert result["outcome"] == "ready", (result["error"], result["issues"], result["query_log"])
+    assert [(leg["origin_id"], leg["destination_id"]) for leg in result["route_table"]] == [
+        ("o", "p1"),
+        ("p1", "p0"),
+        ("p0", "p1"),
+        ("p1", "o"),
+    ]
+    assert result["daily_metrics"][0]["transport_minutes"] == 20
+    assert result["daily_metrics"][0]["attraction_count"] == 1
+
+
+@pytest.mark.parametrize(
+    ("opening_status", "defer_stage", "required"),
+    [
+        (None, None, False),
+        ("found", None, False),
+        ("unknown", None, False),
+        (None, "skeleton", False),
+        ("unknown", "skeleton", True),
+        ("unknown", "first_draft", False),
+        ("found", "first_draft", False),
+    ],
+)
+async def test_timed_draft_receives_routes_and_requested_facts_upfront(
+    monkeypatch, opening_status, defer_stage, required
+):
     monkeypatch.delenv("TRIPWEAVE_EVIDENCE_FIRST")
     events, saved = [], []
 
@@ -52,7 +190,10 @@ async def test_timed_draft_receives_routes_and_requested_facts_upfront(monkeypat
         events.append(tool)
         if tool == "plan_skeleton":
             assert prompt["task"] == "skeleton"
-            return reply(tool, skeleton(needs=gap()["needs"] if opening_status else []))
+            needs = gap()["needs"] if opening_status or defer_stage else []
+            if defer_stage == "skeleton":
+                needs[0]["defer_opening_to_user"] = True
+            return reply(tool, skeleton(needs=needs))
         if tool == "research_search_plan":
             return search_plan_reply(body)
         if tool == "research_report":
@@ -69,22 +210,31 @@ async def test_timed_draft_receives_routes_and_requested_facts_upfront(monkeypat
             assert bool(prompt["planning_facts"]) == bool(opening_status)
             if opening_status:
                 assert prompt["planning_facts"][0]["status"] == opening_status
-            return reply(tool, packet(itinerary(), queries=[]))
+            proposal = packet(itinerary(), queries=[])
+            if defer_stage == "first_draft":
+                need = {**gap()["needs"][0], "defer_opening_to_user": True}
+                proposal["information_needs"] = [need]
+            return reply(tool, proposal)
         assert tool == "review_report"
         return reply(tool, {"summary": "合成校验通过", "suggestions": []})
 
     result = await run_plan(
-        requirements(),
+        requirements(must_visit=["接口景点0"] if required else []),
         "deepseek",
         configured(),
         transport=httpx2.MockTransport(provider),
         on_draft=persist,
     )
-    waiting = opening_status == "unknown"
+    waiting = opening_status == "unknown" and (required or not defer_stage)
     assert result["outcome"] == ("needs_information" if waiting else "ready"), result
     if waiting:
         assert result["itinerary"] is None and result["draft"] == itinerary()
         assert result["issues"][0]["missing_fields"] == ["opening_hours"]
+    assert result["opening_checks"] == (
+        [{"place_id": "p0", "day": 1, "date": "2026-11-21", "status": "awaiting_user_confirmation"}]
+        if defer_stage and not required and opening_status != "found"
+        else []
+    )
     assert result["planning_protocol"] == "evidence_first"
     assert events == [
         "plan_skeleton",

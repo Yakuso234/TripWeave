@@ -171,6 +171,11 @@ class TransferTiming(BaseModel):
     )
 
 
+StopKind = Literal[
+    "activity", "booking", "meal", "hotel", "luggage_dropoff", "luggage_pickup", "departure"
+]
+
+
 class Stop(BaseModel):
     day: int = Field(ge=1, le=7)
     place_id: str
@@ -180,9 +185,9 @@ class Stop(BaseModel):
     end_time: Clock = Field(
         description="结束本站的时刻，也是前往下一站的最早出发时刻，目的地当地时间"
     )
-    kind: Literal["activity", "booking", "meal", "hotel"] = Field(
+    kind: StopKind = Field(
         default="activity",
-        description="activity为实际参观体验，booking为用户固定预约，meal为用餐，hotel为住宿；出发和纯休息不建站",
+        description="activity参观，booking固定预约，meal用餐，hotel住宿，luggage_dropoff寄存，luggage_pickup取行李，departure抵达离城车站或机场；纯休息不建站",
     )
     reason: str = Field(max_length=1000)
     title: str = Field(default="", max_length=100)

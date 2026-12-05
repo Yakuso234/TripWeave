@@ -14,7 +14,7 @@ from .maps import MapError, cached_route, transport_allowed
 MAX_BATCH_QUERIES = 24
 QUERY_FIELDS = {
     "route": {"kind", "origin_id", "destination_id", "transport", "reason"},
-    "nearby_restaurants": {"kind", "place_id", "reason", "purpose"},
+    "nearby_restaurants": {"kind", "place_id", "reason", "purpose", "meal_day", "meal_period"},
     "place_search": {"kind", "query", "reason"},
 }
 PLACE_FIELDS = (
@@ -157,6 +157,13 @@ class QueryExecutor:
                 return "invalid_query_purpose", "不支持该餐饮查询用途。"
             if not self._known(query.get("place_id")):
                 return "unknown_place_id", "餐饮查询锚点必须是本次已查询且城市身份适用的地点ID。"
+            day, period = query.get("meal_day"), query.get("meal_period")
+            if (day is not None or period is not None) and (
+                type(day) is not int
+                or not 1 <= day <= self.req.days
+                or period not in ("breakfast", "lunch", "dinner")
+            ):
+                return "invalid_meal_target", "餐饮查询须标明本次旅行内的日期和早餐、午餐或晚餐。"
         else:
             name = query.get("query")
             if (
@@ -196,6 +203,8 @@ class QueryExecutor:
                 for key, value in query.items()
                 if key in fields and isinstance(value, str)
             }
+            if kind == "nearby_restaurants" and type(query.get("meal_day")) is int:
+                shown_query["meal_day"] = query["meal_day"]
             started = monotonic()
             item = {
                 "query": shown_query,

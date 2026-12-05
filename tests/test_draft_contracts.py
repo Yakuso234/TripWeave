@@ -23,6 +23,35 @@ def requirements(**changes):
     return Requirements.model_validate({"date": "2026-11-21", "nights": 0, **changes})
 
 
+def test_luggage_must_be_collected_before_departure():
+    base = {
+        "day": 1,
+        "place_id": "locker",
+        "kind": "luggage_dropoff",
+        "start_time": "09:00",
+        "end_time": "09:15",
+        "reason": "寄存",
+    }
+    exit_stop = {
+        **base,
+        "place_id": "station",
+        "kind": "departure",
+        "start_time": "15:00",
+        "end_time": "15:30",
+    }
+    places = {"locker", "station"}
+    missing = check_draft_identity(requirements(), draft(stops=[base, exit_stop]), places, [])
+    assert {issue["code"] for issue in missing} == {
+        "luggage_before_departure",
+        "luggage_uncollected",
+    }
+    pickup = {**base, "kind": "luggage_pickup", "start_time": "14:00", "end_time": "14:15"}
+    assert (
+        check_draft_identity(requirements(), draft(stops=[base, pickup, exit_stop]), places, [])
+        == []
+    )
+
+
 def draft(**changes):
     return Itinerary.model_validate(
         {

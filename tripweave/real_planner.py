@@ -922,8 +922,45 @@ def information_issues(request: PlanningInformationRequest) -> list[dict]:
     ]
 
 
+def deferred_openings(data, requests):
+    protected = {place["id"] for place in data.get("must_visit", [])}
+    if booking := data.get("booking"):
+        protected.add(booking["id"])
+    return {
+        (need["place_id"], need["day"])
+        for request in requests
+        for need in request["needs"]
+        if need.get("defer_opening_to_user")
+        and "opening_hours" in need["fields"]
+        and need["place_id"] not in protected
+    }
+
+
+def opening_checks(req, data, draft, requests):
+    if not draft:
+        return []
+    deferred = deferred_openings(data, requests)
+    available = {
+        (fact["place_id"], fact["day"])
+        for fact in data.get("planning_facts", [])
+        if fact["field"] == "opening_hours" and usable_research_fact(fact)
+    }
+    return [
+        {
+            "place_id": place_id,
+            "day": day,
+            "date": (req.date + timedelta(days=day - 1)).isoformat(),
+            "status": "awaiting_user_confirmation",
+        }
+        for place_id, day in sorted(
+            {(stop.place_id, stop.day) for stop in draft.stops if stop.kind == "activity"}
+            & (deferred - available)
+        )
+    ]
+
+
 def unresolved_critical_facts(
-    output: Itinerary, needs: list[dict], facts: list[dict]
+    output: Itinerary, needs: list[dict], facts: list[dict], *, deferred_openings=()
 ) -> list[dict]:
     """A fact for one date cannot silently follow a venue to a different date."""
     fields_by_place = {}
@@ -945,6 +982,11 @@ def unresolved_critical_facts(
             field
             for field in fields_by_place.get(stop.place_id, set())
             if (stop.place_id, stop.day, field) not in available
+            and not (
+                stop.kind == "activity"
+                and field == "opening_hours"
+                and (stop.place_id, stop.day) in deferred_openings
+            )
         )
         if missing:
             issues.append(
@@ -1341,6 +1383,9 @@ async def run_planning_graph(
             "available_research_sources": research_sources(),
             "research_feedback": state.get("research_diagnostics", []),
             "research_limits": state.get("research_limits", []),
+            "opening_checks": opening_checks(
+                req, data, state.get("candidate") or skeleton, state.get("research_requests", [])
+            ),
             "validation_issues": model_context(state.get("issues", [])),
             "instruction": "按本轮输出合同提交行程、结构化查询清单、关键补查需求和暂定假设。"
             "仅根据已提供证据修订；普通工具不可直接调用。查询用明确起点/终点/交通方式，"
@@ -1456,24 +1501,8 @@ async def run_planning_graph(
                 return record({"outcome": "incomplete", "error": str(exc)})
         else:
             candidate = output.draft
-        # Record the model's requested ticket checks, but send only facts
-        # that web research can establish to the research node.
         submitted_needs = output.information_needs
-        web_needs = []
-        for need in submitted_needs:
-            fields = [field for field in need.fields if field != "ticket_availability"]
-            if fields == need.fields:
-                web_needs.append(need)
-            elif fields:
-                web_needs.append(
-                    need.model_copy(
-                        update={
-                            "fields": fields,
-                            "question": "请核对本次日期的"
-                            + "、".join(FIELD_NAMES[field] for field in fields),
-                        }
-                    )
-                )
+        web_needs = researchable_needs(submitted_needs, state.get("research_requests", []))
         request = (
             PlanningInformationRequest(
                 needs=web_needs,
@@ -1583,6 +1612,33 @@ async def run_planning_graph(
         await save_draft({**state, **update}, phase)
         return update
 
+    def researchable_needs(needs, previous_requests):
+        deferred = deferred_openings(
+            data, [*previous_requests, {"needs": [need.model_dump() for need in needs]}]
+        )
+        result = []
+        for need in needs:
+            fields = [
+                field
+                for field in need.fields
+                if field != "ticket_availability"
+                and not (field == "opening_hours" and (need.place_id, need.day) in deferred)
+            ]
+            if fields == need.fields:
+                result.append(need)
+            elif fields:
+                result.append(
+                    need.model_copy(
+                        update={
+                            "fields": fields,
+                            "defer_opening_to_user": False,
+                            "question": "请核对本次日期的"
+                            + "、".join(FIELD_NAMES[field] for field in fields),
+                        }
+                    )
+                )
+        return result
+
     def required_routes(draft):
         routes, days = [], set()
         for day, _, origin, _, stop in planned_legs(req, draft, data["origin"]["id"]):
@@ -1671,10 +1727,7 @@ async def run_planning_graph(
             raw_request = PlanningInformationRequest(
                 needs=skeleton.information_needs, reason="定时前核实骨架的营业和预约条件"
             )
-            for need in raw_request.needs:
-                fields = [field for field in need.fields if field != "ticket_availability"]
-                if fields:
-                    research_needs.append(need.model_copy(update={"fields": fields}))
+            research_needs = researchable_needs(raw_request.needs, [])
         return record(
             {
                 "query_log": results,
@@ -1778,26 +1831,29 @@ async def run_planning_graph(
             required_meal = (
                 kind == "nearby_restaurants" and query.get("purpose") == "required_for_plan"
             )
-            meal_days = (
-                {
-                    stop.day
-                    for stop in draft.stops
-                    if stop.kind == "meal" and stop.place_id == query["place_id"]
-                }
-                if required_meal
-                else set()
-            )
+            meal_days = set()
+            if required_meal:
+                if meal_day := query.get("meal_day"):
+                    if 1 <= meal_day <= req.days:
+                        meal_days.add(meal_day)
+                else:
+                    meal_days = {
+                        stop.day
+                        for stop in draft.stops
+                        if stop.kind == "meal" and stop.place_id == query["place_id"]
+                    }
+                # Unbound legacy requests still surface candidates. They do not
+                # justify revising the whole itinerary when no meal matches.
+                if not meal_days:
+                    continue
             if item["status"] == "ok":
                 if kind == "place_search" and item["new_information"]:
                     trip_wide_decision = True
                 if required_meal and item["data"]:
-                    key = query_key(query)
+                    key = (query_key(query), tuple(sorted(meal_days)), query.get("meal_period"))
                     if key not in delivered_meal_decisions:
                         delivered_meal_decisions.add(key)
-                        if meal_days:
-                            decision_days.update(meal_days)
-                        else:
-                            trip_wide_decision = True
+                        decision_days.update(meal_days)
                 if not required_meal or item["data"]:
                     continue
             elif item.get("requested_by") == "hotel_shortlist":
@@ -2066,7 +2122,10 @@ async def run_planning_graph(
         identities = check_draft_identity(req, state["candidate"], known_places(), data["hotels"])
         issues = identities or await validate(req, state["candidate"], data, maps)
         critical = unresolved_critical_facts(
-            state["candidate"], data.get("critical_needs", []), data.get("planning_facts", [])
+            state["candidate"],
+            data.get("critical_needs", []),
+            data.get("planning_facts", []),
+            deferred_openings=deferred_openings(data, state.get("research_requests", [])),
         )
         critical.extend(
             {
@@ -2112,6 +2171,21 @@ async def run_planning_graph(
     def review_context(state):
         routes = route_table(req, state["candidate"], data["origin"]["id"], maps.cache)
         current_pairs = {(row["origin_id"], row["destination_id"]) for row in routes}
+        meal_evidence = {}
+        meal_stops = [stop for stop in state["candidate"].stops if stop.kind == "meal"]
+        for entry in state.get("query_log", []):
+            query = entry["query"]
+            if query["kind"] != "nearby_restaurants" or entry["status"] != "ok":
+                continue
+            anchor = query["place_id"]
+            day, period = query.get("meal_day"), query.get("meal_period")
+            if not any(stop.day == day if day else stop.place_id == anchor for stop in meal_stops):
+                continue
+            meal_evidence[(anchor, day, period)] = {
+                "place_id": anchor,
+                **({"meal_day": day, "meal_period": period} if day else {}),
+                "options": entry["data"],
+            }
         return {
             "requirements": {**req.model_dump(mode="json"), "hotel_nights": req.hotel_nights},
             "revision_request": (previous_plan or {}).get("revision_request"),
@@ -2123,20 +2197,14 @@ async def run_planning_graph(
                 for (origin_id, destination_id, _), route in maps.cache.items()
                 if (origin_id, destination_id) not in current_pairs
             ],
-            "meal_query_results": [
-                {"place_id": key[1], "options": entry["data"]}
-                for key, entry in executor.cache.items()
-                if key[0] == "nearby_restaurants"
-                and entry["status"] == "ok"
-                and any(
-                    stop.kind == "meal" and stop.place_id == key[1]
-                    for stop in state["candidate"].stops
-                )
-            ],
+            "meal_query_results": list(meal_evidence.values()),
             "draft": state["candidate"].model_dump(mode="json"),
             "program_issues": model_context(state["issues"]),
             "preference_deviations": preference_deviations(req, state["candidate"], data, maps),
             "ticket_status": ticket_status(state["candidate"]),
+            "opening_checks": opening_checks(
+                req, data, state["candidate"], state.get("research_requests", [])
+            ),
             # Only the cited original positions reach final independent review.
             "review": {
                 "status": state["review"]["status"],
@@ -2652,6 +2720,9 @@ async def run_plan(
             "routes": itinerary_routes,
             "route_table": route_rows,
             "ticket_status": ticket_status(measured),
+            "opening_checks": opening_checks(
+                req, data, measured, progress.get("research_requests", [])
+            ),
             "ticket_checks": ticket_checks(
                 req,
                 measured,
