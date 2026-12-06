@@ -113,7 +113,8 @@ REVIEW_INSTRUCTIONS = (
     "没有可用公交估算时，不断言其耗时、优劣或可达。"
     "ticket_status.purchase_requirement/availability为unverified时，购票要求和余票待确认；"
     "planning_facts中已知必约或预约渠道不证明须购票、有票或已完成预约。"
-    "opening_checks列出可选景点由用户出发前确认的开放时间；已标记的普通未知本身无需修订，仍要指出已知冲突或未满足的明确要求。"
+    "opening_checks和pending_visit_facts是出发前待办。将这些站点视为本次安排的一部分，核对路线、时序与体验；仅因资料未知无需提修订。发现已知闭馆或其他硬冲突仍须指出。"
+    "closed_visit_replacements表示程序已经核对原站点当日闭馆并记录替代方案；检查替代路线是否合适，提醒说明原景点无法游览。"
     "meal_query_results仅是附近候选；不能据此断言营业、餐饮限制已满足、价格已确认。"
     "若方案提到寄存、取行李或确定的离城车站/机场，核对这些实际停靠点是否列入正式站表和路线，行李须先取回再离城。"
     "核对说明中的具体休息及到达时刻是否有transfer字段支持。"
@@ -329,6 +330,8 @@ def compact_review_context(context):
             for group in context["meal_query_results"]
         ],
         "opening_checks": context.get("opening_checks", []),
+        "pending_visit_facts": context.get("pending_visit_facts", []),
+        "closed_visit_replacements": context.get("closed_visit_replacements", []),
         "review": review,
         "review_focus": focus,
     }

@@ -179,6 +179,7 @@ StopKind = Literal[
 class Stop(BaseModel):
     day: int = Field(ge=1, le=7)
     place_id: str
+    replaces_place_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     start_time: Clock = Field(
         description="本站活动开始的目的地当地时刻。抵达时刻填transfer.arrival_time，抵达后可以先休息"
     )

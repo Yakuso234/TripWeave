@@ -361,7 +361,9 @@ async def test_research_planner_and_reviewer_keep_private_thinking_isolated():
                 "draft_proposal",
                 packet(itinerary(), needs=gap()["needs"])
                 if counters[role] == 1
-                else packet(itinerary(), queries=[]),
+                else phase_packet(
+                    json.loads(body["messages"][-1]["content"]), itinerary(), queries=[]
+                ),
                 len(calls),
             )
         payload = reply.json()

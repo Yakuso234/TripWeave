@@ -688,8 +688,9 @@ async def validate(req: Requirements, output: Itinerary, data: dict, maps: MapCl
                 keep_kind=kept.kind,
                 keep_place_id=kept.place_id,
             )
+    closed = confirmed_closed_replacements(req, data, output)
     for place in data.get("must_visit", []):
-        if place["id"] not in visits:
+        if place["id"] not in visits and not any(place["id"] == original for original, _ in closed):
             fail("must_visit", f"未安排必去景点：{place['name']}")
     if booking and not any(is_legacy_booking(stop) for stop, _ in booking_occurrences):
         occurrences = [
@@ -718,7 +719,11 @@ async def validate(req: Requirements, output: Itinerary, data: dict, maps: MapCl
             occurrences=occurrences,
             required_days=sorted(visit_days | {req.booking_day}),
         )
-    errors.extend(validate_visit_constraints(req, output, data.get("constrained_places", {})))
+    errors.extend(
+        validate_visit_constraints(
+            req, output, data.get("constrained_places", {}), closed_replacements=closed
+        )
+    )
     errors.extend(validate_research_facts(output, data.get("planning_facts", [])))
     return errors
 
@@ -871,6 +876,7 @@ class PlanningState(TypedDict, total=False):
     research_limits: list[dict]
     facts_updated: bool
     evidence_revision_days: list[int] | None
+    scope_expansion_pending: bool
     review: dict
     query_requests: list
     query_log: list[dict]
@@ -923,16 +929,60 @@ def information_issues(request: PlanningInformationRequest) -> list[dict]:
 
 
 def deferred_openings(data, requests):
-    protected = {place["id"] for place in data.get("must_visit", [])}
-    if booking := data.get("booking"):
-        protected.add(booking["id"])
     return {
         (need["place_id"], need["day"])
         for request in requests
         for need in request["needs"]
-        if need.get("defer_opening_to_user")
-        and "opening_hours" in need["fields"]
-        and need["place_id"] not in protected
+        if need.get("defer_opening_to_user") and "opening_hours" in need["fields"]
+    } | {tuple(pair) for pair in data.get("unconfirmed_openings", [])}
+
+
+def pending_visit_facts(req, data, draft):
+    if not draft:
+        return []
+    active = {
+        (stop.place_id, stop.day) for stop in draft.stops if stop.kind in {"activity", "booking"}
+    }
+    available = {
+        fact_key(fact) for fact in data.get("planning_facts", []) if usable_research_fact(fact)
+    }
+    return [
+        {
+            "place_id": place,
+            "day": day,
+            "field": field,
+            "date": (req.date + timedelta(days=day - 1)).isoformat(),
+        }
+        for place, day, field in sorted(
+            {tuple(key) for key in data.get("deferred_visit_facts", [])} - available
+        )
+        if (place, day) in active and field != "opening_hours"
+    ]
+
+
+def confirmed_closed_replacements(req, data, draft):
+    if not isinstance(draft, Itinerary):
+        return {}
+    fixed = {data["booking"]["id"]} if data.get("booking") else set()
+    fixed.update(
+        data.get("constrained_places", {}).get(item.constraint_id, {}).get("id")
+        for item in req.visit_constraints
+        if item.fixed
+    )
+    closed = {
+        (fact["place_id"], fact["day"])
+        for fact in data.get("planning_facts", [])
+        if fact["field"] == "opening_hours"
+        and fact.get("closed") is True
+        and usable_research_fact(fact)
+    }
+    return {
+        (stop.replaces_place_id, stop.day): stop.place_id
+        for stop in draft.stops
+        if stop.kind == "activity"
+        and stop.place_id != stop.replaces_place_id
+        and stop.replaces_place_id not in fixed
+        and (stop.replaces_place_id, stop.day) in closed
     }
 
 
@@ -940,6 +990,14 @@ def opening_checks(req, data, draft, requests):
     if not draft:
         return []
     deferred = deferred_openings(data, requests)
+    researched_places = {
+        need["place_id"]
+        for need in data.get("critical_needs", [])
+        if "opening_hours" in need["fields"]
+    }
+    deferred.update(
+        (stop.place_id, stop.day) for stop in draft.stops if stop.place_id in researched_places
+    )
     available = {
         (fact["place_id"], fact["day"])
         for fact in data.get("planning_facts", [])
@@ -953,14 +1011,23 @@ def opening_checks(req, data, draft, requests):
             "status": "awaiting_user_confirmation",
         }
         for place_id, day in sorted(
-            {(stop.place_id, stop.day) for stop in draft.stops if stop.kind == "activity"}
+            {
+                (stop.place_id, stop.day)
+                for stop in draft.stops
+                if stop.kind in {"activity", "booking"}
+            }
             & (deferred - available)
         )
     ]
 
 
 def unresolved_critical_facts(
-    output: Itinerary, needs: list[dict], facts: list[dict], *, deferred_openings=()
+    output: Itinerary,
+    needs: list[dict],
+    facts: list[dict],
+    *,
+    deferred_openings=(),
+    deferred_facts=(),
 ) -> list[dict]:
     """A fact for one date cannot silently follow a venue to a different date."""
     fields_by_place = {}
@@ -982,11 +1049,8 @@ def unresolved_critical_facts(
             field
             for field in fields_by_place.get(stop.place_id, set())
             if (stop.place_id, stop.day, field) not in available
-            and not (
-                stop.kind == "activity"
-                and field == "opening_hours"
-                and (stop.place_id, stop.day) in deferred_openings
-            )
+            and (stop.place_id, stop.day, field) not in deferred_facts
+            and not (field == "opening_hours" and (stop.place_id, stop.day) in deferred_openings)
         )
         if missing:
             issues.append(
@@ -1100,6 +1164,7 @@ async def run_planning_graph(
     checked = set()
     compared_hotel_anchors = set()
     delivered_meal_decisions = set()
+    visit_replacements = {}
     research_attempts = dict(continuation.search_attempts) if continuation else {}
     reused_sources = set()
     informed_limits = {fact_key(item): item for item in continuation.limits} if continuation else {}
@@ -1138,7 +1203,15 @@ async def run_planning_graph(
             "hotel_id": draft.hotel_id,
             "stops": [
                 s.model_dump(
-                    include={"day", "place_id", "start_time", "end_time", "kind", "transfer"}
+                    include={
+                        "day",
+                        "place_id",
+                        "replaces_place_id",
+                        "start_time",
+                        "end_time",
+                        "kind",
+                        "transfer",
+                    }
                 )
                 for s in draft.stops
             ],
@@ -1386,6 +1459,13 @@ async def run_planning_graph(
             "opening_checks": opening_checks(
                 req, data, state.get("candidate") or skeleton, state.get("research_requests", [])
             ),
+            "pending_visit_facts": pending_visit_facts(
+                req, data, state.get("candidate") or skeleton
+            ),
+            "visit_replacements": {
+                original: {"count": len(choices), "tried_place_ids": sorted(choices)}
+                for original, choices in visit_replacements.items()
+            },
             "validation_issues": model_context(state.get("issues", [])),
             "instruction": "按本轮输出合同提交行程、结构化查询清单、关键补查需求和暂定假设。"
             "仅根据已提供证据修订；普通工具不可直接调用。查询用明确起点/终点/交通方式，"
@@ -1434,8 +1514,8 @@ async def run_planning_graph(
         if phase == "revision":
             prompt["instruction"] += (
                 "结合本轮validation_issues、route_table与planning_facts一次修订。"
-                "关键资料仍待确认时，按用户偏好决定换可选地点或保留并指明须用户确认的事项；"
-                "必去、已选和固定预约须保留。"
+                "根据实际影响决定保留原安排、交用户核实、调时段或换站。"
+                "必去与已选优先保留，已证实闭馆时可标记替代；固定预约约束仍生效。"
             )
             prompt["route_table"] = route_table(
                 req, state["candidate"], data["origin"]["id"], maps.cache
@@ -1495,6 +1575,25 @@ async def run_planning_graph(
             )
         output = response.output
         if isinstance(output, ScopedRevision):
+            extra = set(output.additional_revision_days) - days
+            if extra:
+                if not output.scope_reason or not extra <= set(range(1, req.days + 1)):
+                    return record(
+                        {"outcome": "incomplete", "error": "扩大修订范围须给出联动原因和有效日期。"}
+                    )
+                trace.append(
+                    {
+                        "event": "revision_scope_expanded",
+                        "days": sorted(days | extra),
+                        "detail": output.scope_reason,
+                    }
+                )
+                return record(
+                    {
+                        "evidence_revision_days": sorted(days | extra),
+                        "scope_expansion_pending": True,
+                    }
+                )
             try:
                 candidate = apply_itinerary_patch(req, state["candidate"], output.patch, days)
             except DraftPatchError as exc:
@@ -1516,9 +1615,10 @@ async def run_planning_graph(
             "query_requests": output.query_requests,
             "assumptions": output.assumptions,
             "information_request": request,
-            "issues": check_draft_identity(req, candidate, known_places(), data["hotels"]),
+            "issues": draft_issues(candidate, state.get("candidate") or skeleton),
             "facts_updated": False,
             "evidence_revision_days": None,
+            "scope_expansion_pending": False,
             "outcome": None,
             "planning_phase": phase,
         }
@@ -1531,7 +1631,8 @@ async def run_planning_graph(
             update["issues"] = update["issues"] + [
                 i
                 for i in state["issues"]
-                if i.get("code") not in {"query_failed", "route_queries_missing"}
+                if i.get("category") == "draft_error"
+                and i.get("code") not in {"query_failed", "route_queries_missing"}
                 and not any(
                     (i.get("code"), i.get("place_id"), i.get("day"))
                     == (current.get("code"), current.get("place_id"), current.get("day"))
@@ -1612,16 +1713,67 @@ async def run_planning_graph(
         await save_draft({**state, **update}, phase)
         return update
 
+    def draft_issues(draft, previous=None):
+        places = known_places()
+        closed = confirmed_closed_replacements(req, data, draft)
+        issues = check_draft_identity(
+            req,
+            draft,
+            places,
+            data["hotels"],
+            closed_replacements={original for original, _ in closed},
+        )
+        originals = (
+            {stop.place_id for stop in previous.stops if stop.kind in {"activity", "booking"}}
+            if previous
+            else set()
+        )
+        proposed = {}
+        for stop in draft.stops:
+            original = stop.replaces_place_id
+            if not original:
+                continue
+            choices = proposed.setdefault(original, set(visit_replacements.get(original, ())))
+            choices.add(stop.place_id)
+            if (
+                stop.kind != "activity"
+                or original == stop.place_id
+                or original not in places
+                or (
+                    original not in originals
+                    and original not in visit_replacements
+                    and (original, stop.day) not in closed
+                )
+                or len(choices) > 2
+            ):
+                issues.append(
+                    {
+                        "category": "draft_error",
+                        "code": "visit_replacement_limit",
+                        "day": stop.day,
+                        "place_id": original,
+                        "message": "换站须标记原景点，每个原景点最多试两个不同备选，之后从已试地点中取舍。",
+                    }
+                )
+        if not issues:
+            visit_replacements.update(proposed)
+            data["visit_replacement_counts"] = {
+                original: len(choices) for original, choices in visit_replacements.items()
+            }
+        return issues
+
     def researchable_needs(needs, previous_requests):
         deferred = deferred_openings(
             data, [*previous_requests, {"needs": [need.model_dump() for need in needs]}]
         )
+        deferred_facts = {tuple(key) for key in data.get("deferred_visit_facts", [])}
         result = []
         for need in needs:
             fields = [
                 field
                 for field in need.fields
                 if field != "ticket_availability"
+                and (need.place_id, need.day, field) not in deferred_facts
                 and not (field == "opening_hours" and (need.place_id, need.day) in deferred)
             ]
             if fields == need.fields:
@@ -1751,7 +1903,7 @@ async def run_planning_graph(
             ]
         )
         draft = state["candidate"]
-        light_issues = check_draft_identity(req, draft, known_places(), data["hotels"])
+        light_issues = draft_issues(draft, state.get("candidate"))
         initial_missing = (
             required_routes(draft)[0]
             if state["planning_phase"] == "first_draft" and not light_issues
@@ -2008,12 +2160,36 @@ async def run_planning_graph(
             rounds += 1
             record({"research_rounds": rounds})
             report = await researcher(eligible, research_attempts)
+        old_facts = {fact_key(f): f for f in state["research_facts"]}
         facts = state["research_facts"] + report.get("facts", [])
         # Keep history for audit/context; business checks use the latest version
         # of each field so superseded opening windows cannot contradict repairs.
         latest = {(f["place_id"], f["day"], f["field"]): f for f in facts}
         data["planning_facts"] = list(latest.values())
         outcome = report.get("outcome", "needs_information")
+        changed = {
+            key
+            for key in requested_keys
+            if key in latest
+            and usable_research_fact(latest[key])
+            and latest[key] != old_facts.get(key)
+        }
+        new_unknown = {
+            key
+            for key in requested_keys
+            if key in latest
+            and not usable_research_fact(latest[key])
+            and (key not in old_facts or usable_research_fact(old_facts[key]))
+        }
+        unconfirmed = {tuple(pair) for pair in data.get("unconfirmed_openings", [])}
+        new_pending = {
+            (place, day)
+            for place, day, field in requested_keys
+            if field == "opening_hours"
+            and (place, day, field) in latest
+            and not usable_research_fact(latest[(place, day, field)])
+        } - unconfirmed
+        data["unconfirmed_openings"] = sorted(unconfirmed | new_pending)
         limit_feedback = []
         for key in dict.fromkeys(requested_keys):
             code = limit_for(key)
@@ -2049,8 +2225,27 @@ async def run_planning_graph(
         for item in newly_limited:
             informed_limits[(item["place_id"], item["day"], item["field"])] = item
             trace.append({"event": "research_field_limited", **item})
-        issues = report.get("issues", [])
-        can_return = outcome in {"complete", "needs_information"}
+        issues = [
+            issue
+            for issue in report.get("issues", [])
+            if set(issue.get("missing_fields", ())) != {"opening_hours"}
+        ]
+        failed_contract = any(
+            d.get("code") == "model_output_invalid" for d in report.get("diagnostics", [])
+        )
+        can_return = outcome in {"complete", "needs_information"} or failed_contract
+        if can_return:
+            pending = {
+                key
+                for key in requested_keys
+                if key not in latest or not usable_research_fact(latest[key])
+            }
+            previous_pending = {tuple(key) for key in data.get("deferred_visit_facts", [])}
+            data["deferred_visit_facts"] = sorted(previous_pending | pending)
+            new_unknown.update(pending - previous_pending)
+            issues = [issue for issue in issues if issue.get("category") != "missing_fact"]
+            if failed_contract:
+                report["error"] = None
         if not eligible and not newly_limited:
             issues = [
                 {
@@ -2094,8 +2289,11 @@ async def run_planning_graph(
                 "research_diagnostics": state.get("research_diagnostics", [])
                 + report.get("diagnostics", []),
                 "research_limits": list(informed_limits.values()),
-                "facts_updated": can_return,
-                "evidence_revision_days": None,
+                "facts_updated": bool(changed),
+                "evidence_revision_days": sorted(
+                    {day for _, day, _ in changed | new_unknown}
+                    | {item["day"] for item in newly_limited}
+                ),
                 "information_request": None,
                 "outcome": None if can_return else outcome,
                 "issues": state["issues"] + issues,
@@ -2119,13 +2317,19 @@ async def run_planning_graph(
                 }
             )
         checked.add(signature)
-        identities = check_draft_identity(req, state["candidate"], known_places(), data["hotels"])
+        identities = draft_issues(state["candidate"], state["candidate"])
         issues = identities or await validate(req, state["candidate"], data, maps)
         critical = unresolved_critical_facts(
             state["candidate"],
             data.get("critical_needs", []),
             data.get("planning_facts", []),
-            deferred_openings=deferred_openings(data, state.get("research_requests", [])),
+            deferred_openings={
+                (check["place_id"], check["day"])
+                for check in opening_checks(
+                    req, data, state["candidate"], state.get("research_requests", [])
+                )
+            },
+            deferred_facts={tuple(key) for key in data.get("deferred_visit_facts", [])},
         )
         critical.extend(
             {
@@ -2158,7 +2362,7 @@ async def run_planning_graph(
             }
         )
         outcome = None
-        if critical:
+        if critical and len(issues) == len(critical):
             outcome = "needs_information"
         elif (
             issues
@@ -2205,6 +2409,13 @@ async def run_planning_graph(
             "opening_checks": opening_checks(
                 req, data, state["candidate"], state.get("research_requests", [])
             ),
+            "pending_visit_facts": pending_visit_facts(req, data, state["candidate"]),
+            "closed_visit_replacements": [
+                {"original_place_id": original, "day": day, "replacement_place_id": replacement}
+                for (original, day), replacement in confirmed_closed_replacements(
+                    req, data, state["candidate"]
+                ).items()
+            ],
             # Only the cited original positions reach final independent review.
             "review": {
                 "status": state["review"]["status"],
@@ -2386,6 +2597,8 @@ async def run_planning_graph(
     def after_proposal(state):
         if state.get("outcome"):
             return END
+        if state.get("scope_expansion_pending"):
+            return "propose"
         return "collect_queries"
 
     def after_queries(state):
@@ -2400,7 +2613,11 @@ async def run_planning_graph(
     def after_research(state):
         if state.get("outcome"):
             return END
-        return "propose" if state.get("facts_updated") or state["issues"] else "check_candidate"
+        return (
+            "propose"
+            if not state.get("candidate") or state.get("evidence_revision_days") or state["issues"]
+            else "check_candidate"
+        )
 
     def next_step(state):
         if state.get("outcome"):
@@ -2723,6 +2940,14 @@ async def run_plan(
             "opening_checks": opening_checks(
                 req, data, measured, progress.get("research_requests", [])
             ),
+            "pending_visit_facts": pending_visit_facts(req, data, measured),
+            "visit_replacement_counts": data.get("visit_replacement_counts", {}),
+            "closed_visit_replacements": [
+                {"original_place_id": original, "day": day, "replacement_place_id": replacement}
+                for (original, day), replacement in confirmed_closed_replacements(
+                    req, data, measured
+                ).items()
+            ],
             "ticket_checks": ticket_checks(
                 req,
                 measured,

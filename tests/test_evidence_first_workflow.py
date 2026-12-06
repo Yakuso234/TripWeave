@@ -4,7 +4,7 @@ import json
 
 import httpx2
 import pytest
-from draft_helpers import packet, phase_packet, reply
+from draft_helpers import packet, phase_packet, reply, route_queries
 from test_planning_research import fact, sources
 from test_planning_workflow import gap, itinerary, map_response, requirements, search_plan_reply
 from test_real_planner import configured
@@ -43,7 +43,63 @@ def skeleton_for(plan):
     }
 
 
-async def test_restaurant_search_center_can_differ_from_meal_and_revise_only_target_day(monkeypatch):
+async def test_closed_required_visit_reports_replacement_and_rejects_third_choice():
+    original = itinerary()
+    revision = 0
+
+    def provider(request):
+        nonlocal revision
+        if request.url.host != "api.deepseek.com":
+            return map_response(request)
+        if request.url.path.endswith("/tools/search"):
+            return sources("2026-11-21当天闭馆，暂停对外开放。")
+        body = json.loads(request.content)
+        tool = body["tools"][0]["function"]["name"]
+        prompt = json.loads(body["messages"][-1]["content"])
+        if tool == "research_search_plan":
+            return search_plan_reply(body)
+        if tool == "research_report":
+            place_id = prompt["tasks"][0]["place_id"]
+            answer = (
+                fact(value="当天闭馆", closed=True, windows=[])
+                if place_id == "p0"
+                else {"place_id": place_id, "day": 1, "field": "opening_hours", "status": "unknown"}
+            )
+            return reply(tool, {"facts": [answer]})
+        if tool == "review_report":
+            assert prompt["closed_visit_replacements"] == [
+                {"original_place_id": "p0", "day": 1, "replacement_place_id": "p1"}
+            ]
+            assert prompt["opening_checks"][0]["place_id"] == "p1"
+            return reply(tool, {"summary": "合成校验通过", "suggestions": []})
+        if prompt["task"] == "first_draft":
+            return reply(tool, packet(original, needs=gap()["needs"]))
+        revision += 1
+        place_id = ("p1", "p2", "p3", "p1")[revision - 1]
+        draft = itinerary()
+        draft["stops"][0].update(place_id=place_id, replaces_place_id="p0")
+        if revision == 4:
+            assert prompt["visit_replacements"]["p0"]["count"] == 2
+            assert any(
+                issue["code"] == "visit_replacement_limit" for issue in prompt["validation_issues"]
+            )
+        needs = gap(place_id=place_id)["needs"] if revision <= 2 else []
+        return reply(tool, phase_packet(prompt, draft, queries=route_queries(draft), needs=needs))
+
+    result = await run_plan(
+        requirements(must_visit=["接口景点0"]),
+        "deepseek",
+        configured().model_copy(update={"max_requests": None, "max_candidates": None}),
+        transport=httpx2.MockTransport(provider),
+    )
+    assert result["outcome"] == "ready", (result["error"], result["issues"])
+    assert result["visit_replacement_counts"] == {"p0": 2}
+    assert revision == 4
+
+
+async def test_restaurant_search_center_can_differ_from_meal_and_revise_only_target_day(
+    monkeypatch,
+):
     monkeypatch.delenv("TRIPWEAVE_EVIDENCE_FIRST")
     plan = itinerary(days=2)
     plan["stops"].append(
@@ -161,7 +217,7 @@ async def test_luggage_collection_and_station_are_checked_as_route_stops(monkeyp
         ("found", None, False),
         ("unknown", None, False),
         (None, "skeleton", False),
-        ("unknown", "skeleton", True),
+        (None, "skeleton", True),
         ("unknown", "first_draft", False),
         ("found", "first_draft", False),
     ],
@@ -225,14 +281,10 @@ async def test_timed_draft_receives_routes_and_requested_facts_upfront(
         transport=httpx2.MockTransport(provider),
         on_draft=persist,
     )
-    waiting = opening_status == "unknown" and (required or not defer_stage)
-    assert result["outcome"] == ("needs_information" if waiting else "ready"), result
-    if waiting:
-        assert result["itinerary"] is None and result["draft"] == itinerary()
-        assert result["issues"][0]["missing_fields"] == ["opening_hours"]
+    assert result["outcome"] == "ready", result
     assert result["opening_checks"] == (
         [{"place_id": "p0", "day": 1, "date": "2026-11-21", "status": "awaiting_user_confirmation"}]
-        if defer_stage and not required and opening_status != "found"
+        if opening_status == "unknown" or (defer_stage and opening_status is None)
         else []
     )
     assert result["planning_protocol"] == "evidence_first"
@@ -241,7 +293,7 @@ async def test_timed_draft_receives_routes_and_requested_facts_upfront(
         "route",
         *(["research_search_plan", "search", "research_report"] if opening_status else []),
         "draft_proposal",
-        *([] if waiting else ["review_report"]),
+        "review_report",
     ]
     assert (
         saved[0]["phase"] == "first_draft" and saved[0]["route_table"][0]["duration_minutes"] == 5

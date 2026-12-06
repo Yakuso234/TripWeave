@@ -5,7 +5,7 @@ import json
 
 import httpx2
 import pytest
-from draft_helpers import packet
+from draft_helpers import packet, phase_packet
 from fastapi.testclient import TestClient
 from test_planning_research import fact, search_plan_args, sources
 from test_planning_research import final as research_final
@@ -88,7 +88,13 @@ async def test_role_requests_tokens_and_limits_match_supplier_without_double_cou
             reply = (
                 completion("draft_proposal", packet(itinerary(), needs=gap()["needs"]), n)
                 if roles[role] == 1
-                else completion("draft_proposal", packet(itinerary(), queries=[]), n)
+                else completion(
+                    "draft_proposal",
+                    phase_packet(
+                        json.loads(body["messages"][-1]["content"]), itinerary(), queries=[]
+                    ),
+                    n,
+                )
             )
         elif names == {"research_search_plan"}:
             reply = completion("research_search_plan", search_plan_args(body), n)

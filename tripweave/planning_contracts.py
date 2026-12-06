@@ -75,7 +75,7 @@ class PlanningNeed(Contract):
     defer_opening_to_user: bool = Field(
         default=False,
         exclude_if=lambda value: not value,
-        description="可选景点的开放时间交用户确认时填true；仍须在fields填写opening_hours",
+        description="开放时间交用户确认时填true；仍须在fields填写opening_hours",
     )
 
     @field_validator("fields", mode="before")
@@ -368,13 +368,19 @@ def _satisfies_constraint(stop, constraint: VisitConstraint) -> bool:
     )
 
 
-def validate_visit_constraints(req, output, resolved_by_constraint: Mapping) -> list[dict]:
+def validate_visit_constraints(
+    req, output, resolved_by_constraint: Mapping, *, closed_replacements=()
+) -> list[dict]:
     """Check known identity, full duration, allowed windows and fixed appointments."""
     issues = []
     numbered = list(_numbered_stops(output))
     for constraint in getattr(req, "visit_constraints", []):
         place_id = _place_id(resolved_by_constraint.get(constraint.constraint_id))
         place_id = place_id or constraint.place_id
+        if not constraint.fixed and any(
+            (place_id, window.day) in closed_replacements for window in constraint.windows
+        ):
+            continue
         occurrences = [
             (stop, number) for stop, number in numbered if place_id and stop.place_id == place_id
         ]

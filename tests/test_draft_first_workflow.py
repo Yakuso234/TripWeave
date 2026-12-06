@@ -487,7 +487,8 @@ async def test_research_plans_search_then_extracts_and_keeps_early_draft():
         assert names == {"draft_proposal"}
         return reply(
             "draft_proposal",
-            packet(
+            phase_packet(
+                json.loads(body["messages"][-1]["content"]),
                 itinerary(),
                 queries=None if len(calls) == 1 else [],
                 needs=gap()["needs"] if len(calls) == 1 else [],

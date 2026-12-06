@@ -624,8 +624,10 @@ function timelineStop(plan, stops, day, index) {
     ? `<div class="leg">↗ 从上一站${esc(leg.mode)}约${esc(leg.duration_minutes)}分钟${leg.distance_meters?' · '+(leg.distance_meters/1000).toFixed(1)+'公里':''} · ${esc(leg.source)}</div>`
     : '';
   const kind = STOP_KIND_LABELS[stop.kind] || '活动';
-  const openingPending = stop.kind === 'activity' && plan.opening_checks?.some(check =>
+  const openingPending = ['activity','booking'].includes(stop.kind) && plan.opening_checks?.some(check =>
     check.day === day && check.place_id === stop.place_id && check.status === 'awaiting_user_confirmation');
+  const pendingFacts = (plan.pending_visit_facts || []).filter(fact=>fact.day===day && fact.place_id===stop.place_id
+    && ['activity','booking'].includes(stop.kind)).map(fact=>researchFieldLabels[fact.field] || fact.field);
   const ticket = ['activity','booking'].includes(stop.kind) && plan.ticket_checks?.find(check =>
     check.day === day && check.place_id === stop.place_id && check.start_time === stop.start_time);
   const ticketActions = ticket && !ticket.confirmed && !stalePlan(plan) && plan.mode === 'deepseek'
@@ -637,6 +639,7 @@ function timelineStop(plan, stops, day, index) {
   return `<article class="stop"><div class="stop-time">${esc(stop.start_time)}<small>至 ${esc(stop.end_time)}</small></div>
     <div>${transferSummary(stop)}${tag(kind)}<h3>${esc(stopHeading(stop,place))}</h3>${route}
     ${openingPending ? '<p class="small"><strong>开放时间待确认</strong> · 出发前请核对当天开放时间</p>' : ''}
+    ${pendingFacts.length ? `<p class="small"><strong>${pendingFacts.map(esc).join('、')}待确认</strong> · 出发前请核对</p>` : ''}
     ${ticket ? `<p class="small"><strong>${ticket.confirmed ? '你已确认该场次有票' : '出发前确认该场次余票'}</strong>${ticketSources ? ' · '+ticketSources : ''}</p>${ticketActions}` : ''}
     <p>安排建议：${esc(stop.reason)}</p><div class="stop-meta">${esc(place.address||'')} · ${esc(place.source||'来源待确认')}</div></div></article>`;
 }
@@ -707,7 +710,10 @@ function itinerarySummary(plan, requirements, issues) {
   const places = new Map((plan.places || []).map(place => [place.id, place.name]));
   const required = plan.must_visit_ids?.map(id => {
     const stop = stops.find(item => item.place_id === id && ['activity', 'booking'].includes(item.kind));
-    return `<li>${esc(places.get(id) || '必去景点')} · ${stop ? '第 ' + stop.day + ' 天' : '未安排'}</li>`;
+    const replacement = plan.closed_visit_replacements?.find(item=>item.original_place_id===id);
+    const status = stop ? '第 ' + stop.day + ' 天' : replacement
+      ? '第 ' + replacement.day + ' 天闭馆，已改为 ' + (places.get(replacement.replacement_place_id) || '附近备选') : '未安排';
+    return `<li>${esc(places.get(id) || '必去景点')} · ${esc(status)}</li>`;
   }).join('');
   const pending = (requirements.must_visit || []).map(name => `<li>${esc(name)} · 暂无安排记录</li>`).join('');
   const check = planningOutcomeLabel(plan);

@@ -285,7 +285,11 @@ async def test_planner_research_return_uses_independent_context_and_shared_usage
             assert "search_place_information" not in tool_names(body)
             return completion("research_report", {"facts": [fact()]}, number)
         events.append("planner_resume")
-        return completion("draft_proposal", packet(itinerary(), queries=[]), number)
+        return completion(
+            "draft_proposal",
+            phase_packet(json.loads(body["messages"][-1]["content"]), itinerary(), queries=[]),
+            number,
+        )
 
     result = await run(requirements(notes=PRIVATE_NOTE), provider)
     assert result["outcome"] == "ready", result
@@ -377,8 +381,8 @@ async def test_planner_rejects_one_cited_field_without_an_extra_model_call(late_
         )
 
     result = await run(requirements(), provider)
-    assert result["outcome"] == "needs_information", result
-    assert result["usage"]["requests"] == 4 + late_rejection
+    assert result["outcome"] == "ready", result
+    assert result["usage"]["requests"] == 5 + late_rejection
     assert result["research_rounds"] == result["research_search_calls"] == 1
     assert [
         (item["day"], item["field"], item["evidence_status"]) for item in result["research_facts"]
@@ -390,14 +394,13 @@ async def test_planner_rejects_one_cited_field_without_an_extra_model_call(late_
     assert result["research_facts"][0]["citations"]
     assert result["research_facts"][-1]["citations"] == []
     assert result["research_facts"][-1]["windows"] == []
-    assert result["issues"][0]["missing_fields"] == ["opening_hours"]
-    diagnostic = result["issues"][0]["diagnostics"][0]
+    assert result["opening_checks"][0]["place_id"] == "p0"
+    diagnostic = next(
+        item for item in result["research_diagnostics"] if item["code"] == "planner_rejected"
+    )
     assert diagnostic["code"] == "planner_rejected"
     assert diagnostic["message"] == reason
-    restored = PlanningContinuation.from_candidate(requirements(), result, [])
-    assert restored.facts == [result["research_facts"][-1], result["research_facts"][1]]
-    assert restored.search_attempts[("p0", 1, "opening_hours")] == 1
-    assert restored.diagnostics == [diagnostic]
+    assert result["itinerary"] == itinerary()
 
 
 async def test_research_searches_model_queries_concurrently_within_limit():
@@ -468,7 +471,9 @@ async def test_research_searches_model_queries_concurrently_within_limit():
         initial = prompt["task"] == "first_draft"
         return completion(
             "draft_proposal",
-            packet(itinerary(), needs=needs if initial else [], queries=None if initial else []),
+            phase_packet(
+                prompt, itinerary(), needs=needs if initial else [], queries=None if initial else []
+            ),
             1 if initial else 4,
         )
 
@@ -511,24 +516,27 @@ async def test_research_rejects_model_query_for_unrequested_place_before_search(
                 len(attempted_plans) + 1,
             )
         assert tool_names(body) == {"draft_proposal"}
-        assert not attempted_plans
-        return completion("draft_proposal", packet(itinerary(), needs=gap()["needs"]), 1)
+        prompt = json.loads(body["messages"][-1]["content"])
+        return completion(
+            "draft_proposal",
+            phase_packet(prompt, itinerary(), needs=[] if attempted_plans else gap()["needs"]),
+            1,
+        )
 
     result = await run(requirements(), provider)
 
     assert len(attempted_plans) == 2
-    assert result["outcome"] == "incomplete", result
+    assert result["outcome"] == "ready", result
+    assert result["opening_checks"][0]["place_id"] == "p0"
     assert result["research_search_calls"] == 0
     assert any(item["code"] == "model_output_invalid" for item in result["research_diagnostics"])
 
 
-async def test_fact_return_allows_one_full_revision_then_restores_local_repairs():
+async def test_fact_return_only_repairs_the_affected_day():
     original = itinerary(days=2)
     original["stops"][0]["reason"] = "PRIVATE-DRAFT-REASON-MUST-NOT-REACH-RESEARCH"
     first = deepcopy(original)
     first["stops"][0]["start_time"] = "00:00"
-    after = deepcopy(original)
-    after["stops"][1]["start_time"] = "00:00"
     calls = []
     planners = []
     events = []
@@ -552,19 +560,19 @@ async def test_fact_return_allows_one_full_revision_then_restores_local_repairs(
         if len(planners) == 1:
             value = packet(first, needs=gap()["needs"])
         elif len(planners) == 2:
-            value = packet(after, queries=[])
+            value = phase_packet(json.loads(body["messages"][-1]["content"]), original, queries=[])
         else:
             value = phase_packet(json.loads(body["messages"][-1]["content"]), original, queries=[])
         return completion("draft_proposal", value, len(calls))
 
     result = await run(requirements(days=2, notes=PRIVATE_NOTE), provider)
     assert result["outcome"] == "ready", result
-    assert result["usage"]["requests"] == 6
+    assert result["usage"]["requests"] == 5
     assert result["itinerary"] == original
     research_input = json.dumps([call["messages"] for call in calls[1:3]])
     assert "PRIVATE-DRAFT-REASON" not in research_input and PRIVATE_NOTE not in research_input
     after_facts = json.loads(planners[1]["messages"][-1]["content"])
-    assert after_facts["draft"] == first and "revision_days" not in after_facts
+    assert after_facts["draft"] == first and after_facts["revision_days"] == [1]
     assert after_facts["planning_facts"][0]["field"] == "opening_hours"
     (conflict,) = after_facts["validation_issues"]
     assert (
@@ -579,10 +587,7 @@ async def test_fact_return_allows_one_full_revision_then_restores_local_repairs(
         "p0",
     )
     assert conflict["shortfall_minutes"] == 5
-    assert events == ["planner", "route", "route", "web", "planner", "planner"]
-    next_revision = json.loads(planners[2]["messages"][-1]["content"])
-    assert next_revision["revision_days"] == [2]
-    assert next_revision["draft"]["stops"][0] == after["stops"][0]
+    assert events == ["planner", "route", "route", "web", "planner"]
     assert result["research_rounds"] == result["research_search_calls"] == 1
 
 
@@ -618,7 +623,8 @@ async def test_unknown_returns_to_planner_once_but_service_failure_stops(search_
             )
         return completion(
             "draft_proposal",
-            packet(
+            phase_packet(
+                json.loads(body["messages"][-1]["content"]),
                 itinerary(),
                 queries=None if len(models) == 1 else [],
                 needs=gap()["needs"] if len(models) == 1 else [],
@@ -627,20 +633,19 @@ async def test_unknown_returns_to_planner_once_but_service_failure_stops(search_
         )
 
     result = await run(requirements(), provider)
-    assert result["outcome"] == (
-        "service_error" if search_mode == "service_error" else "needs_information"
-    ), result
-    assert result["status"] == "conflict" and result["itinerary"] is None
+    assert result["outcome"] == ("service_error" if search_mode == "service_error" else "ready"), (
+        result
+    )
     assert (
         result["usage"]["requests"]
-        == len(models)
-        == {"unknown": 4, "no_results": 5, "service_error": 3}[search_mode]
+        == len(models) + (search_mode != "service_error")
+        == {"unknown": 5, "no_results": 6, "service_error": 3}[search_mode]
     )
-    assert result["draft"] == itinerary()
+    assert (result["draft"] or result["itinerary"]) == itinerary()
     assert result["research_rounds"] == 1
     assert len(searches) == (2 if search_mode == "no_results" else 1)
     assert result["research_facts"][0]["status"] == "unknown"
-    assert result["issues"][0]["missing_fields"] == ["opening_hours"]
+    assert bool(result["opening_checks"])
     assert bool(result["error"]) == (search_mode == "service_error")
 
 
@@ -681,7 +686,12 @@ async def test_second_information_request_can_research_and_reach_approved_plan()
         )
         return completion(
             "draft_proposal",
-            packet(itinerary(), queries=None if len(planners) == 1 else [], needs=needs),
+            phase_packet(
+                json.loads(body["messages"][-1]["content"]),
+                itinerary(),
+                queries=None if len(planners) == 1 else [],
+                needs=needs,
+            ),
             len(calls),
         )
 
@@ -731,12 +741,14 @@ async def test_research_limit_includes_recovery_and_filters_mixed_requests():
             needs[0]["question"] = "换一个来源再核实白天能否参观。"
         return completion(
             "draft_proposal",
-            packet(itinerary(), queries=None if len(planners) == 1 else [], needs=needs),
+            phase_packet(
+                prompt, itinerary(), queries=None if len(planners) == 1 else [], needs=needs
+            ),
             1,
         )
 
     result = await run(requirements(), provider, limit=None)
-    assert result["outcome"] == "needs_information", result
+    assert result["outcome"] == "ready", result
     assert result["research_rounds"] == 2 and len(searches) == len(planners) == 3
     assert research_tasks == [["opening_hours"], ["opening_hours"], ["last_admission"]]
     assert "开放" not in searches[-1]["query"]
@@ -746,9 +758,8 @@ async def test_research_limit_includes_recovery_and_filters_mixed_requests():
     assert planners[1]["research_limits"][0]["search_attempts"] == 2
     assert "已查过2次" in planners[1]["research_limits"][0]["message"]
     assert planners[1]["planning_facts"][0]["status"] == "unknown"
-    assert result["issues"][0]["code"] == "research_no_progress"
-    assert result["draft"] == itinerary() and result["itinerary"] is None
-    assert any(t["event"] == "research_no_progress" for t in result["trace"])
+    assert result["issues"] == [] and result["itinerary"] == itinerary()
+    assert result["opening_checks"][0]["place_id"] == "p0"
 
 
 async def test_reservation_channel_does_not_resolve_requirement_or_availability():
@@ -801,7 +812,7 @@ async def test_reservation_channel_does_not_resolve_requirement_or_availability(
             needs[0]["fields"].append("ticket_availability")
         return completion(
             "draft_proposal",
-            packet(itinerary(), queries=None if needs else [], needs=needs),
+            phase_packet(prompt, itinerary(), queries=None if needs else [], needs=needs),
             1,
         )
 
@@ -865,7 +876,7 @@ async def test_research_and_planning_cannot_each_reset_the_request_budget():
     assert result["draft"] == itinerary() and result["itinerary"] is None
 
 
-async def test_move_to_unresearched_day_keeps_a_declared_critical_gap_open():
+async def test_model_can_expand_revision_and_moved_visit_gets_new_date_check():
     calls, searches = [], []
     planners = []
     moved = itinerary(days=2)
@@ -888,17 +899,26 @@ async def test_move_to_unresearched_day_keeps_a_declared_critical_gap_open():
         if len(planners) == 1:
             value = packet(itinerary(days=2), needs=gap()["needs"])
         else:
-            value = packet(moved, queries=route_queries(moved) if len(planners) == 2 else [])
+            context = json.loads(body["messages"][-1]["content"])
+            if len(planners) == 2:
+                assert context["revision_days"] == [1]
+                value = phase_packet(context, itinerary(days=2), queries=[]) | {
+                    "additional_revision_days": [2],
+                    "scope_reason": "需要对调两天景点",
+                }
+            else:
+                value = phase_packet(
+                    context, moved, queries=route_queries(moved) if len(planners) == 3 else []
+                )
         return completion("draft_proposal", value, len(calls))
 
     result = await run(requirements(days=2), provider)
-    assert result["outcome"] == "needs_information", result
-    assert result["draft"] == moved and result["itinerary"] is None
+    assert result["outcome"] == "ready", result
+    assert result["itinerary"] == moved
     assert result["research_rounds"] == len(searches) == 1
-    assert result["usage"]["requests"] == len(calls) == 4
-    issue = next(i for i in result["issues"] if i["code"] == "critical_fact_date_missing")
-    assert issue["day"] == 2 and issue["place_id"] == "p0"
-    assert issue["missing_fields"] == ["opening_hours"]
+    assert (
+        result["opening_checks"][0]["day"] == 2 and result["opening_checks"][0]["place_id"] == "p0"
+    )
 
 
 async def test_distinct_user_fixed_appointments_can_repeat_one_place_across_days():
@@ -1075,6 +1095,11 @@ def test_user_reservation_information_resumes_saved_draft_through_review(tmp_pat
         if "review_report" in tool_names(body):
             model_roles.append("reviewer")
             assert prompt["program_issues"] == []
+            if prompt["pending_visit_facts"]:
+                assert prompt["draft"] == original
+                return completion(
+                    "review_report", {"summary": "待用户核对预约", "suggestions": []}, 1
+                )
             assert prompt["draft"] == updated
             assert prompt["queried_data"]["planning_facts"][0]["evidence_status"] == "user_reported"
             return completion("review_report", {"summary": "通过", "suggestions": []}, 1)
@@ -1105,11 +1130,34 @@ def test_user_reservation_information_resumes_saved_draft_through_review(tmp_pat
             gap(field="reservation_requirement")["needs"] if prompt["task"] == "first_draft" else []
         )
         return completion(
-            "draft_proposal", packet(original, queries=None if needs else [], needs=needs), 1
+            "draft_proposal",
+            phase_packet(prompt, original, queries=None if needs else [], needs=needs),
+            1,
         )
 
     async def simulate_suppliers(*args, **kwargs):
-        return await run_plan(*args, **kwargs, transport=httpx2.MockTransport(provider))
+        result = await run_plan(*args, **kwargs, transport=httpx2.MockTransport(provider))
+        if not kwargs.get("continuation"):
+            # Historical candidates used the blocking status before user checks were introduced.
+            assert result["outcome"] == "ready" and result["pending_visit_facts"]
+            return {
+                **result,
+                "status": "conflict",
+                "outcome": "needs_information",
+                "draft": result["itinerary"],
+                "itinerary": None,
+                "issues": [
+                    {
+                        "code": "critical_fact_date_missing",
+                        "category": "missing_fact",
+                        "place_id": "p0",
+                        "day": 1,
+                        "missing_fields": ["reservation_requirement"],
+                        "message": "历史缺口",
+                    }
+                ],
+            }
+        return result
 
     monkeypatch.setattr(application, "run_plan", simulate_suppliers)
     with TestClient(application.create_app(str(tmp_path / "resume.sqlite3"))) as client:
@@ -1148,6 +1196,7 @@ def test_user_reservation_information_resumes_saved_draft_through_review(tmp_pat
             "research_search_plan",
             "research",
             "revision",
+            "reviewer",
             "revision",
             "reviewer",
         ]
@@ -1296,7 +1345,9 @@ async def test_repeating_user_supplied_facts_does_not_mark_them_missing(also_mis
             )
         assert tool_names(body) == {"draft_proposal"}
         prompts.append(context)
-        return completion("draft_proposal", packet(original, needs=[need]), len(prompts))
+        return completion(
+            "draft_proposal", phase_packet(context, original, needs=[need]), len(prompts)
+        )
 
     result = await run_plan(
         req,

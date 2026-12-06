@@ -117,6 +117,8 @@ class ItineraryPatch(Contract):
 
 class ScopedRevision(EvidenceRequests):
     patch: ItineraryPatch
+    additional_revision_days: list[int] = Field(default_factory=list, max_length=7)
+    scope_reason: Reason | None = None
 
 
 class DraftPatchError(ValueError):
@@ -305,6 +307,8 @@ def check_draft_identity(
     draft: Itinerary | SkeletonProposal,
     places: Mapping | Iterable,
     hotels: Mapping | Iterable,
+    *,
+    closed_replacements=(),
 ) -> list[dict]:
     """Cheap checks before saving a provisional draft; no route/web lookup.
 
@@ -319,7 +323,7 @@ def check_draft_identity(
 
     visits = {stop.place_id for stop in draft.stops if stop.kind in {"activity", "booking"}}
     for selection in req.selected_attractions:
-        if selection.id not in visits:
+        if selection.id not in visits and selection.id not in closed_replacements:
             fail(
                 "must_visit",
                 f"草稿遗漏用户已经选定的景点「{selection.name}」。",

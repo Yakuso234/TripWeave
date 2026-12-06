@@ -81,7 +81,9 @@ async def test_three_roles_think_at_configured_effort_and_only_explicit_context_
                 assert context["task"] == "revision"
                 assert context["draft"] == itinerary()
                 assert context["planning_facts"][0]["evidence_status"] == "web_reported"
-                response = completion("draft_proposal", packet(itinerary(), queries=[]), len(calls))
+                response = completion(
+                    "draft_proposal", phase_packet(context, itinerary(), queries=[]), len(calls)
+                )
         return with_thinking(response, f"PRIVATE-THINKING-{role}-{number}")
 
     settings = configured().model_copy(

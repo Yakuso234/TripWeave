@@ -1126,6 +1126,20 @@ test('opening-hours confirmation is visible on the matching day and does not blo
   assert.doesNotMatch(h.itinerary(),/开放时间待确认/);
 });
 
+test('a closed required visit shows its replacement and the replacement stays eligible with pending facts', () => {
+  const h=harness();
+  const plan=h.S.candidate;
+  const stop=plan.itinerary.stops[0];
+  plan.places.push({id:'closed-original',name:'原景点'});
+  plan.must_visit_ids=['closed-original'];
+  plan.closed_visit_replacements=[{original_place_id:'closed-original',day:stop.day,replacement_place_id:stop.place_id}];
+  plan.pending_visit_facts=[{day:stop.day,place_id:stop.place_id,field:'reservation_requirement'}];
+  const html=h.itinerary();
+  assert.match(html,/原景点 · 第 1 天闭馆，已改为/);
+  assert.match(html,/预约[^<]*待确认/);
+  assert.equal(h.canAccept(),true);
+});
+
 test('unverified ticket status remains distinct from user-supplied reservation facts', () => {
   const h=harness();
   const candidate=h.S.candidate;

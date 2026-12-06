@@ -4,7 +4,7 @@ import json
 
 import httpx2
 import pytest
-from draft_helpers import packet
+from draft_helpers import packet, phase_packet
 from pydantic_ai.usage import RunUsage
 from test_planning_research import (
     QUOTE,
@@ -349,7 +349,9 @@ async def test_prefetched_research_uses_only_in_scope_followups(
                 "review_report", {"summary": "合成通过", "suggestions": []}, 1
             )
         needs = [need(question=question)] if context["task"] == "first_draft" else []
-        return planner_completion("draft_proposal", packet(itinerary(), needs=needs), 1)
+        return planner_completion(
+            "draft_proposal", phase_packet(context, itinerary(), needs=needs), 1
+        )
 
     result = await run_plan(
         requirements(must_visit=["接口景点0"]),
@@ -461,7 +463,9 @@ async def test_recovery_prioritizes_required_stop_in_bounded_batch():
             )
         return planner_completion(
             "draft_proposal",
-            packet(itinerary(), needs=needs if context["task"] == "first_draft" else []),
+            phase_packet(
+                context, itinerary(), needs=needs if context["task"] == "first_draft" else []
+            ),
             1,
         )
 
@@ -538,14 +542,16 @@ async def test_unknown_returns_to_planner_and_cannot_be_hidden_for_required_plac
         if not required:
             plan["stops"][0]["place_id"] = "p1"
         queries = None if not required and len(calls) == 4 else []
-        return planner_completion("draft_proposal", packet(plan, queries=queries), len(calls))
+        return planner_completion(
+            "draft_proposal", phase_packet(prompt, plan, queries=queries), len(calls)
+        )
 
     req = requirements(selected_attractions=[{"id": "p0", "name": "接口景点0"}] if required else [])
     result = await run_plan(req, "deepseek", configured(), transport=httpx2.MockTransport(provider))
-    assert result["outcome"] == ("needs_information" if required else "ready"), result
+    assert result["outcome"] == "ready", result
     if required:
-        assert result["itinerary"] is None and result["draft"]["stops"][0]["place_id"] == "p0"
-        assert result["issues"][0]["code"] == "critical_fact_date_missing"
+        assert result["itinerary"]["stops"][0]["place_id"] == "p0"
+        assert result["opening_checks"][0]["place_id"] == "p0"
     else:
         assert result["itinerary"]["stops"][0]["place_id"] == "p1"
     store = Store(str(tmp_path / "diagnostics.db"))
