@@ -13,6 +13,14 @@ class MapError(Exception):
     pass
 
 
+class PlaceUnresolved(MapError):
+    pass
+
+
+class RouteUnavailable(MapError):
+    pass
+
+
 def transport_allowed(preference: str, requested: str) -> bool:
     return requested == preference or preference == "mixed" and requested == "walking"
 
@@ -33,7 +41,12 @@ def distance(a: dict, b: dict) -> float:
 
 class MapClient:
     def __init__(
-        self, client: httpx2.AsyncClient, key: str, max_calls: int = 50, *, interval: float = 0
+        self,
+        client: httpx2.AsyncClient,
+        key: str,
+        max_calls: int | None = 50,
+        *,
+        interval: float = 0,
     ):
         self.client, self.key, self.max_calls = client, key, max_calls
         self.calls = 0
@@ -46,7 +59,7 @@ class MapClient:
     async def request(self, path: str, params: dict) -> dict:
         for attempt in range(2):
             async with self.request_slot:
-                if self.calls >= self.max_calls:
+                if self.max_calls is not None and self.calls >= self.max_calls:
                     raise MapError("本次地图请求已达到上限，请减少活动或重试")
                 loop = asyncio.get_running_loop()
                 delay = self.next_request_at - loop.time()
@@ -210,11 +223,13 @@ class MapClient:
             if normalize("NFKC", place["name"]).strip().casefold() == name
         }
         if not exact:
-            raise MapError(
+            raise PlaceUnresolved(
                 f"高德未找到匹配的{label}「{query}」。请检查是否输错，或填写高德上的完整名称。"
             )
         if len(exact) > 1:
-            raise MapError(f"高德找到多个同名{label}「{query}」。请填写含分馆或分店的完整名称。")
+            raise PlaceUnresolved(
+                f"高德找到多个同名{label}「{query}」。请填写含分馆或分店的完整名称。"
+            )
         return next(iter(exact.values()))
 
     async def route(self, a: dict, b: dict, city: str, mode: str) -> dict:
@@ -280,7 +295,9 @@ class MapClient:
                 if best is None or candidate[0] < best[0]:
                     best, transport = candidate, "公共交通"
         if best is None:
-            raise MapError(f"未取得「{a['name']}」至「{b['name']}」的可用路线，不能据此安排交通")
+            raise RouteUnavailable(
+                f"未取得「{a['name']}」至「{b['name']}」的可用路线，请核对交通方式"
+            )
         duration, meters = math.ceil(best[0] / 60), round(best[1])
         result = {
             "origin_id": a["id"],

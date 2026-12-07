@@ -19,6 +19,7 @@ from tripweave.planning_continuation import (
     PlanningContinuation,
     UserReservationRequirement,
     UserTicketConfirmation,
+    user_fact_entries,
 )
 from tripweave.real_planner import run_plan
 
@@ -1252,6 +1253,83 @@ def test_ready_ticket_confirmation_saves_new_version_without_provider_calls(tmp_
         assert saved["ticket_checks"][0]["confirmed"] is True
         assert app.state.store.get_candidate(trip["id"], source["id"])["ticket_checks"] == [check]
         assert client.post(url + f"/candidates/{saved['id']}/accept").status_code == 200
+
+
+@pytest.mark.parametrize("changes_entry_time", [False, True])
+def test_ordinary_revision_preserves_ticket_confirmation_only_for_same_slot(
+    tmp_path, monkeypatch, changes_entry_time
+):
+    monkeypatch.setenv("AMAP_API_KEY", "mock-map")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "mock-model")
+    monkeypatch.setenv("TRIPWEAVE_EVIDENCE_FIRST", "0")
+    req = requirements(
+        days=2,
+        visit_constraints=[
+            {
+                "constraint_id": "day-one-ticket",
+                "place_query": "接口景点0",
+                "windows": [{"day": 1, "start_time": "10:00", "end_time": "13:00"}],
+                "require_ticket_confirmation": True,
+            }
+        ],
+    )
+    original = itinerary(days=2)
+    revised = deepcopy(original)
+    revised["stops"][1].update(start_time="11:00", end_time="12:00")
+    if changes_entry_time:
+        revised["stops"][0].update(start_time="11:00", end_time="12:00")
+    supplied = UserTicketConfirmation(
+        field="ticket_availability", place_id="p0", day=1, start_time="10:00", confirmed=True
+    )
+
+    def provider(request):
+        if request.url.host != "api.deepseek.com":
+            return map_response(request)
+        body = json.loads(request.content)
+        context = json.loads(body["messages"][-1]["content"])
+        assert context["planning_facts"] == user_fact_entries(supplied, req)
+        return completion("draft_proposal", phase_packet(context, revised), 1)
+
+    async def simulate_suppliers(*args, **kwargs):
+        return await run_plan(
+            *args,
+            **kwargs,
+            transport=httpx2.MockTransport(with_approved_review(provider)),
+        )
+
+    monkeypatch.setattr(application, "run_plan", simulate_suppliers)
+    app = application.create_app(str(tmp_path / "revision-tickets.sqlite3"), require_accounts=False)
+    with TestClient(app) as client:
+        trip = client.post("/api/trips", json=req.model_dump(mode="json")).json()
+        app.state.store.add_candidate(
+            {
+                "id": "confirmed-source",
+                "trip_id": trip["id"],
+                "requirements_revision": 1,
+                "base_version": 0,
+                "status": "ready",
+                "outcome": "ready",
+                "mode": "deepseek",
+                "requirements": req.model_dump(mode="json"),
+                "itinerary": original,
+                "research_facts": user_fact_entries(supplied, req),
+            }
+        )
+        result = client.post(
+            f"/api/trips/{trip['id']}/plan",
+            json={
+                "source_plan_id": "confirmed-source",
+                "expected_requirements_revision": 1,
+                "revision_notes": "两天都延后" if changes_entry_time else "只改第二天",
+            },
+        )
+    assert result.status_code == 200, result.text
+    candidate = result.json()
+    assert candidate["outcome"] == ("needs_information" if changes_entry_time else "ready"), (
+        candidate["error"],
+        candidate["issues"],
+    )
+    assert candidate["ticket_checks"][0]["confirmed"] is not changes_entry_time
 
 
 async def test_explicit_ticket_gate_requires_confirmation_for_the_planned_time():

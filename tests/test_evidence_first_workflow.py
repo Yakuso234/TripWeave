@@ -9,7 +9,8 @@ from test_planning_research import fact, sources
 from test_planning_workflow import gap, itinerary, map_response, requirements, search_plan_reply
 from test_real_planner import configured
 
-from tripweave.real_planner import run_plan
+from tripweave.domain import Itinerary
+from tripweave.real_planner import confirmed_closed_replacements, run_plan
 
 
 def skeleton(*, place_id="p0", needs=None):
@@ -41,6 +42,55 @@ def skeleton_for(plan):
             for stop in plan["stops"]
         ],
     }
+
+
+@pytest.mark.parametrize("too_short", [False, True])
+async def test_program_checks_missing_route_without_asking_the_model_for_queries(
+    monkeypatch, too_short
+):
+    monkeypatch.delenv("TRIPWEAVE_EVIDENCE_FIRST")
+    original = itinerary()
+    original["stops"][0].update(place_id="p1", start_time="09:03" if too_short else "10:00")
+    revised = itinerary()
+    revised["stops"][0]["place_id"] = "p1"
+    phases = []
+
+    def provider(request):
+        if request.url.host != "api.deepseek.com":
+            return map_response(request)
+        body = json.loads(request.content)
+        tool = body["tools"][0]["function"]["name"]
+        prompt = json.loads(body["messages"][-1]["content"])
+        phases.append(tool)
+        if tool == "plan_skeleton":
+            return reply(tool, skeleton())
+        if tool == "review_report":
+            return reply(tool, {"summary": "合成校验通过", "suggestions": []})
+        if prompt["task"] == "first_draft":
+            return reply(tool, packet(original, queries=[]))
+        assert prompt["revision_days"] == [1]
+        (issue,) = prompt["validation_issues"]
+        assert (issue["code"], issue["shortfall_minutes"]) == ("connection", 2)
+        return reply(tool, phase_packet(prompt, revised, queries=[]))
+
+    result = await run_plan(
+        requirements(strict_preferences=["start_time"]),
+        "deepseek",
+        configured(),
+        transport=httpx2.MockTransport(provider),
+    )
+    assert result["outcome"] == "ready", (result["error"], result["issues"])
+    assert result["itinerary"] == (revised if too_short else original)
+    assert phases == [
+        "plan_skeleton",
+        "draft_proposal",
+        *(["draft_proposal"] if too_short else []),
+        "review_report",
+    ]
+    (inferred,) = [
+        item for item in result["query_log"] if item.get("requested_by") == "draft_route"
+    ]
+    assert (inferred["query"]["destination_id"], inferred["data"]["duration_minutes"]) == ("p1", 5)
 
 
 async def test_closed_required_visit_reports_replacement_and_rejects_third_choice():
@@ -77,7 +127,7 @@ async def test_closed_required_visit_reports_replacement_and_rejects_third_choic
         revision += 1
         place_id = ("p1", "p2", "p3", "p1")[revision - 1]
         draft = itinerary()
-        draft["stops"][0].update(place_id=place_id, replaces_place_id="p0")
+        draft["stops"][0]["place_id"] = place_id
         if revision == 4:
             assert prompt["visit_replacements"]["p0"]["count"] == 2
             assert any(
@@ -95,6 +145,118 @@ async def test_closed_required_visit_reports_replacement_and_rejects_third_choic
     assert result["outcome"] == "ready", (result["error"], result["issues"])
     assert result["visit_replacement_counts"] == {"p0": 2}
     assert revision == 4
+
+
+@pytest.mark.parametrize("second_day_closed", [False, True])
+def test_one_closed_day_does_not_clear_a_two_day_choice(second_day_closed):
+    req = requirements(
+        days=2,
+        visit_constraints=[
+            {
+                "constraint_id": "visit-p0",
+                "place_id": "p0",
+                "windows": [
+                    {"day": day, "start_time": "10:00", "end_time": "14:00"} for day in (1, 2)
+                ],
+            }
+        ],
+    )
+    draft = itinerary(days=2)
+    draft["stops"][0].update(place_id="p2", replaces_place_id="p0")
+    first = fact(value="当天闭馆", closed=True, windows=[])
+    second = {**first, "day": 2, "closed": second_day_closed}
+    data = {"constrained_places": {"visit-p0": {"id": "p0"}}, "planning_facts": [first, second]}
+    assert confirmed_closed_replacements(req, data, Itinerary.model_validate(draft)) == (
+        {("p0", 1): "p2"} if second_day_closed else {}
+    )
+
+
+async def test_unavailable_route_is_reported_once_then_left_for_the_user(monkeypatch):
+    monkeypatch.delenv("TRIPWEAVE_EVIDENCE_FIRST")
+    draft = itinerary()
+    draft["stops"][0]["place_id"] = "p1"
+    route_calls = []
+    phases = []
+
+    def provider(request):
+        if request.url.host != "api.deepseek.com":
+            if "/direction/" in request.url.path and "draft_proposal" in phases:
+                route_calls.append(request.url.path)
+                return httpx2.Response(200, json={"status": "1", "route": {"paths": []}})
+            return map_response(request)
+        body = json.loads(request.content)
+        tool = body["tools"][0]["function"]["name"]
+        prompt = json.loads(body["messages"][-1]["content"])
+        phases.append(tool)
+        if tool == "plan_skeleton":
+            return reply(tool, skeleton())
+        if tool == "review_report":
+            (row,) = prompt["route_table"]
+            assert row["status"] == "awaiting_user_confirmation"
+            assert row["duration_minutes"] is None
+            return reply(tool, {"summary": "合成校验通过", "suggestions": []})
+        if prompt["task"] != "first_draft":
+            assert prompt["revision_days"] == [1]
+            assert any(
+                issue["code"] == "route_queries_missing" for issue in prompt["validation_issues"]
+            )
+        return reply(tool, phase_packet(prompt, draft, queries=[]))
+
+    result = await run_plan(
+        requirements(transport="walking"),
+        "deepseek",
+        configured(),
+        transport=httpx2.MockTransport(provider),
+    )
+    assert result["outcome"] == "ready", (result["error"], result["issues"])
+    assert len(route_calls) == 1
+    assert phases == ["plan_skeleton", "draft_proposal", "draft_proposal", "review_report"]
+    assert result["route_table"][0]["status"] == "awaiting_user_confirmation"
+    assert result["route_table"][0]["duration_minutes"] is None
+
+
+async def test_optional_place_lookup_does_not_repeat_http_after_no_exact_match(monkeypatch):
+    monkeypatch.delenv("TRIPWEAVE_EVIDENCE_FIRST")
+    draft = itinerary()
+    query = {"kind": "place_search", "query": "待核对展馆", "reason": "核对用户提出的备选"}
+    lookups = 0
+    revisions = 0
+
+    def provider(request):
+        nonlocal lookups, revisions
+        if request.url.host != "api.deepseek.com":
+            if request.url.params.get("keywords") == query["query"]:
+                lookups += 1
+                return httpx2.Response(200, json={"status": "1", "pois": []})
+            return map_response(request)
+        body = json.loads(request.content)
+        tool = body["tools"][0]["function"]["name"]
+        prompt = json.loads(body["messages"][-1]["content"])
+        if tool == "plan_skeleton":
+            return reply(tool, skeleton())
+        if tool == "review_report":
+            return reply(tool, {"summary": "合成校验通过", "suggestions": []})
+        if prompt["task"] == "revision":
+            revisions += 1
+            assert revisions == 1
+            assert prompt["evidence_results"][0]["code"] == "place_unresolved"
+        return reply(tool, phase_packet(prompt, draft, queries=[query]))
+
+    result = await run_plan(
+        requirements(),
+        "deepseek",
+        configured(),
+        previous_plan={
+            "itinerary": draft,
+            "places": [],
+            "revision_request": "如顺路可考虑待核对展馆",
+        },
+        transport=httpx2.MockTransport(provider),
+    )
+    assert result["outcome"] == "ready", (result["error"], result["issues"])
+    assert lookups == revisions == 1
+    assert result["pending_place_checks"] == ["待核对展馆"]
+    assert result["itinerary"] == draft
 
 
 async def test_restaurant_search_center_can_differ_from_meal_and_revise_only_target_day(

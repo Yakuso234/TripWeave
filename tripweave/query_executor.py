@@ -9,7 +9,7 @@ from copy import deepcopy
 from time import monotonic
 from unicodedata import normalize
 
-from .maps import MapError, cached_route, transport_allowed
+from .maps import MapError, PlaceUnresolved, RouteUnavailable, cached_route, transport_allowed
 
 MAX_BATCH_QUERIES = 24
 QUERY_FIELDS = {
@@ -236,7 +236,11 @@ class QueryExecutor:
                     query["kind"] == "route" and cached_route(self.maps.cache, *key[1:]) is not None
                 )
                 item["cache_hit"] = map_cached
-                if self.maps.calls >= self.maps.max_calls and not map_cached:
+                if (
+                    self.maps.max_calls is not None
+                    and self.maps.calls >= self.maps.max_calls
+                    and not map_cached
+                ):
                     item.update(
                         code="map_budget_exhausted", error="本次地图请求预算已用完，该查询未执行。"
                     )
@@ -265,9 +269,13 @@ class QueryExecutor:
                             item["data"] = _project(place, PLACE_FIELDS)
                         item.update(status="ok", new_information=True)
                     except MapError as exc:
+                        code = {
+                            PlaceUnresolved: "place_unresolved",
+                            RouteUnavailable: "route_unavailable",
+                        }.get(type(exc), "map_query_failed")
                         item.update(
                             status="error",
-                            code="map_query_failed",
+                            code=code,
                             error=str(exc),
                             new_information=True,
                         )

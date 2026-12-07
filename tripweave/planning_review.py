@@ -111,6 +111,7 @@ REVIEW_INSTRUCTIONS = (
     "③摘要和站点说明的证据一致性。route_table中的估算是已查路线，说明不能仍标待查询。"
     "实际交通方式以mode为准。只有checked_modes含transit才确认执行过公交查询；mixed请求和步行估算不能作此证明。"
     "没有可用公交估算时，不断言其耗时、优劣或可达。"
+    "route_table标为awaiting_user_confirmation的路段留给用户出发前核实，仍检查其他可验证的冲突；说明不得把该段时长写成已证实。"
     "ticket_status.purchase_requirement/availability为unverified时，购票要求和余票待确认；"
     "planning_facts中已知必约或预约渠道不证明须购票、有票或已完成预约。"
     "opening_checks和pending_visit_facts是出发前待办。将这些站点视为本次安排的一部分，核对路线、时序与体验；仅因资料未知无需提修订。发现已知闭馆或其他硬冲突仍须指出。"

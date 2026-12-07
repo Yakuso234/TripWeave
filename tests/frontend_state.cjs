@@ -1096,6 +1096,12 @@ test('the route table provides route status independently of legacy route rows a
   assert.match(h.itinerary(),/已查询方式 步行<\/div>/);
   candidate.route_table[0].checked_modes.push('transit');
   assert.match(h.itinerary(),/已查询方式 步行、公共交通<\/div>/);
+  candidate.route_table[2].status='awaiting_user_confirmation';
+  candidate.pending_place_checks=['展馆<script>'];
+  const pending=h.itinerary();
+  assert.match(pending,/路线待确认 · 出发前请核对走法和耗时/);
+  assert.match(pending,/展馆&lt;script&gt; · 请核对正式名称和地址/);
+  assert.doesNotMatch(pending,/路线 · 已取得高德估算：null|<script>/);
   delete candidate.route_table;
   assert.match(h.itinerary(),/99分钟/);
 });

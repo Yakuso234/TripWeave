@@ -593,6 +593,7 @@ function checkedRouteModes(route) {
 function routeEvidenceSummary(route) {
   if (!route) return '';
   if (route.status === 'unknown') return '<div class="leg">路线 · 待查询</div>';
+  if (route.status === 'awaiting_user_confirmation') return '<div class="leg">路线待确认 · 出发前请核对走法和耗时</div>';
   if (route.status === 'same_place') return '<div class="leg">同一地点 · 无跨地点路线</div>';
   const buffer = route.buffer_minutes == null ? '' : route.buffer_basis === 'upper_bound'
     ? ` · 站间最多余 ${esc(route.buffer_minutes)} 分钟，实际出发与休息待确认`
@@ -729,6 +730,7 @@ function itinerarySummary(plan, requirements, issues) {
     ${required || pending ? `<h3>必去景点</h3><ul>${required || pending}</ul>` : ''}
     ${planningOutcomeMessage(plan) ? `<p class="small">${esc(planningOutcomeMessage(plan))}</p>` : ''}
     ${ticketChecks.length ? `<p class="notice"><strong>票务核实状态</strong> ${ticketChecks.join(' · ')}</p>` : ''}
+    ${plan.pending_place_checks?.length ? `<h3>地点待确认</h3><ul>${plan.pending_place_checks.map(name=>`<li>${esc(name)} · 请核对正式名称和地址</li>`).join('')}</ul>` : ''}
     ${issues.length ? `<div class="notice danger">${issues.map(esc).join('<br>')}</div>` : ''}
     ${supplied.length ? `<h3>你补充的资料</h3><ul>${supplied.map(fact=>`<li>${esc(dateFor(fact.day,requirements))} · ${esc(places.get(fact.place_id) || fact.place_id)} · ${esc(researchFieldLabels[fact.field] || fact.field)}：${esc(fact.value)}${(fact.windows || []).map(window=>` ${esc(window.start_time)}–${esc(window.end_time)}`).join('、')}</li>`).join('')}</ul>` : ''}
     ${pacingSummary(plan)}

@@ -577,6 +577,16 @@ def create_app(database: str | None = None, *, require_accounts: bool | None = N
                 "itinerary": source["itinerary"],
                 "places": [p for p in source.get("places", []) if p["id"] in prior_ids],
                 "revision_request": revision,
+                "user_facts": [
+                    fact
+                    for fact in source.get("research_facts", [])
+                    if fact.get("evidence_status") == "user_reported"
+                    and fact.get("status") == "found"
+                    and fact.get("place_id") in prior_ids
+                    and isinstance(fact.get("day"), int)
+                    and 1 <= fact["day"] <= req.days
+                    and fact.get("date") == (req.date + timedelta(days=fact["day"] - 1)).isoformat()
+                ],
                 "research_sources": [
                     snapshot
                     for snapshot in source.get("research_sources", [])
