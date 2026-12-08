@@ -130,6 +130,7 @@ class PlanningContinuation:
     limits: list[dict]
     diagnostics: list[dict]
     research_sources: list[dict] = field(default_factory=list)
+    assist_suggestions: list[dict] = field(default_factory=list)
 
     @classmethod
     def from_candidate(cls, req: Requirements, source: dict, supplied: list[UserFact]):
@@ -224,4 +225,5 @@ class PlanningContinuation:
                 for item in source.get("research_diagnostics", [])
             ],
             research_sources=source.get("research_sources", []),
+            assist_suggestions=source.get("assist_suggestions", []),
         )

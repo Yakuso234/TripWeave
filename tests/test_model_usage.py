@@ -141,6 +141,7 @@ async def test_role_requests_tokens_and_limits_match_supplier_without_double_cou
             "started_at",
             "model",
             "role",
+            "effort",
             "phase",
             "status",
             "max_output_tokens",
@@ -297,7 +298,7 @@ def test_active_config_exposes_budget_not_credentials(tmp_path):
         "run_timeout_seconds": 600,
         "planner_max_output_tokens": None,
         "research_max_output_tokens": None,
-        "reviewer_max_output_tokens": None,
+        "assisted_planning": True,
         "input_token_limit": None,
     }
     with pytest.raises(ValueError):

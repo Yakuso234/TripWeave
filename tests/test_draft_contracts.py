@@ -52,6 +52,38 @@ def test_luggage_must_be_collected_before_departure():
     )
 
 
+def test_duplicate_luggage_dropoff_reports_both_days_and_accepts_either_repair():
+    dropoff = {
+        "day": 1,
+        "place_id": "locker",
+        "kind": "luggage_dropoff",
+        "start_time": "09:00",
+        "end_time": "09:15",
+        "reason": "寄存",
+    }
+    pickup = {
+        **dropoff,
+        "day": 2,
+        "kind": "luggage_pickup",
+        "start_time": "17:00",
+        "end_time": "17:15",
+    }
+    next_dropoff = {**dropoff, "day": 2}
+    req = requirements(days=2)
+    places = {"locker"}
+    (issue,) = check_draft_identity(req, draft(stops=[dropoff, next_dropoff, pickup]), places, [])
+    assert issue["code"] == "luggage_double_dropoff"
+    assert issue["day"] == 2 and issue["related_days"] == [1, 2]
+    assert check_draft_identity(req, draft(stops=[dropoff, pickup]), places, []) == []
+    first_pickup = {**pickup, "day": 1}
+    assert (
+        check_draft_identity(
+            req, draft(stops=[dropoff, first_pickup, next_dropoff, pickup]), places, []
+        )
+        == []
+    )
+
+
 def draft(**changes):
     return Itinerary.model_validate(
         {

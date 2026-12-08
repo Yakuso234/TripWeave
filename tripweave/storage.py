@@ -704,6 +704,7 @@ class Store:
             "query_requests",
             "pending_information",
             "assumptions",
+            "assist_suggestions",
             "query_log",
             "route_table",
             "research_sources",

@@ -877,7 +877,8 @@ async def test_research_and_planning_cannot_each_reset_the_request_budget():
     assert result["draft"] == itinerary() and result["itinerary"] is None
 
 
-async def test_model_can_expand_revision_and_moved_visit_gets_new_date_check():
+@pytest.mark.parametrize("mode", ["legacy", "inline", "inline_declared"])
+async def test_model_can_expand_revision_and_moved_visit_gets_new_date_check(mode):
     calls, searches = [], []
     planners = []
     moved = itinerary(days=2)
@@ -903,10 +904,13 @@ async def test_model_can_expand_revision_and_moved_visit_gets_new_date_check():
             context = json.loads(body["messages"][-1]["content"])
             if len(planners) == 2:
                 assert context["revision_days"] == [1]
-                value = phase_packet(context, itinerary(days=2), queries=[]) | {
-                    "additional_revision_days": [2],
-                    "scope_reason": "需要对调两天景点",
-                }
+                if mode == "legacy":
+                    value = phase_packet(context, itinerary(days=2), queries=[])
+                else:
+                    value = phase_packet(context, moved, queries=route_queries(moved))
+                value["scope_reason"] = "需要对调两天景点，避免沿用原日期的开放结论"
+                if mode != "inline":
+                    value["additional_revision_days"] = [2]
             else:
                 value = phase_packet(
                     context, moved, queries=route_queries(moved) if len(planners) == 3 else []
@@ -916,6 +920,7 @@ async def test_model_can_expand_revision_and_moved_visit_gets_new_date_check():
     result = await run(requirements(days=2), provider)
     assert result["outcome"] == "ready", result
     assert result["itinerary"] == moved
+    assert len(planners) == (3 if mode == "legacy" else 2)
     assert result["research_rounds"] == len(searches) == 1
     assert (
         result["opening_checks"][0]["day"] == 2 and result["opening_checks"][0]["place_id"] == "p0"
@@ -1057,6 +1062,7 @@ def test_unaccepted_workflow_result_and_draft_facts_survive_api_restart(tmp_path
 
 
 def test_user_reservation_information_resumes_saved_draft_through_review(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRIPWEAVE_ASSISTED_PLANNING", "false")
     monkeypatch.setenv("AMAP_API_KEY", "fixture-map-key")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture-model-key")
     model_roles, searches, routes = [], [], []
@@ -1287,6 +1293,11 @@ def test_ordinary_revision_preserves_ticket_confirmation_only_for_same_slot(
             return map_response(request)
         body = json.loads(request.content)
         context = json.loads(body["messages"][-1]["content"])
+        names = tool_names(body)
+        if names in ({"initial_precheck"}, {"final_precheck"}):
+            (tool,) = names
+            assert user_fact_entries(supplied, req)[0] in context["evidence"].values()
+            return completion(tool, {"reason": "已核对用户提供的场次", "suggestions": []}, 1)
         assert context["planning_facts"] == user_fact_entries(supplied, req)
         return completion("draft_proposal", phase_packet(context, revised), 1)
 

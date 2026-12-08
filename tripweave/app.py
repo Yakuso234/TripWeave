@@ -212,13 +212,9 @@ def create_app(database: str | None = None, *, require_accounts: bool | None = N
             )
             if map_configured(settings)
             else [],
-            "model": settings.model,
+            "model": settings.model_for("planner"),
             "planning_budget": planning_budget(settings),
-            "thinking_configuration": {
-                "planner": {"enabled": True, "effort": settings.planner_effort},
-                "research": {"enabled": True, "effort": settings.research_effort},
-                "reviewer": {"enabled": True, "effort": settings.reviewer_effort},
-            },
+            "thinking_configuration": settings.thinking_configuration(),
             "provider": "DeepSeek / 兼容接口",
             "base_url": settings.base_url,
             "default_date": tomorrow.isoformat(),

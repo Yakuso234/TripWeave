@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 
+from pydantic_ai.exceptions import UsageLimitExceeded
+
 
 def planning_budget(settings) -> dict:
     return {
@@ -17,7 +19,11 @@ def planning_budget(settings) -> dict:
         "run_timeout_seconds": settings.run_timeout,
         "planner_max_output_tokens": settings.planner_max_tokens,
         "research_max_output_tokens": settings.research_max_tokens,
-        "reviewer_max_output_tokens": settings.reviewer_max_tokens,
+        **(
+            {"assisted_planning": True}
+            if settings.assisted_planning
+            else {"reviewer_max_output_tokens": settings.reviewer_max_tokens}
+        ),
         "input_token_limit": None,
     }
 
@@ -27,8 +33,9 @@ def count(value):
 
 
 class ModelUsageRecorder:
-    def __init__(self):
+    def __init__(self, max_requests=None):
         self.started = time.monotonic()
+        self.max_requests = max_requests
         self.calls = []
         self._starts = {}
         self._role = ContextVar("tripweave_usage_role", default="planner")
@@ -53,6 +60,12 @@ class ModelUsageRecorder:
     async def request(self, request):
         if not request.url.path.endswith("/chat/completions"):
             return
+        role = self._role.get()
+        stage = self._stage.get()
+        if self.max_requests is not None and len(self.calls) >= (
+            self.max_requests - (role in {"experience", "constraint"} and stage != "final_precheck")
+        ):
+            raise UsageLimitExceeded("规划模型请求预算已用完")
         try:
             payload = json.loads(request.content)
         except ValueError, UnicodeDecodeError:
@@ -64,8 +77,11 @@ class ModelUsageRecorder:
             "number": number,
             "started_at": datetime.now(UTC).isoformat(),
             "model": payload.get("model") if isinstance(payload.get("model"), str) else None,
-            "role": self._role.get(),
-            "phase": self._stage.get(),
+            "role": role,
+            "effort": payload.get("reasoning_effort")
+            if payload.get("reasoning_effort") in ("low", "high", "max")
+            else None,
+            "phase": stage,
             "status": "pending",
             "max_output_tokens": count(
                 payload.get("max_completion_tokens", payload.get("max_tokens"))

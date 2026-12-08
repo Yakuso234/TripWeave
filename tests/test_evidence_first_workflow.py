@@ -1,6 +1,7 @@
 """Exercise the default evidence-first graph through synthetic supplier HTTP."""
 
 import json
+from datetime import UTC, datetime, timedelta
 
 import httpx2
 import pytest
@@ -42,6 +43,90 @@ def skeleton_for(plan):
             for stop in plan["stops"]
         ],
     }
+
+
+@pytest.mark.parametrize("scenario", ["rain", "unavailable", "outside_forecast_window"])
+async def test_weather_reaches_existing_planner_calls_by_trip_date(monkeypatch, scenario):
+    monkeypatch.delenv("TRIPWEAVE_EVIDENCE_FIRST")
+    today = (datetime.now(UTC) + timedelta(hours=8)).date()
+    start = today + timedelta(days=14 if scenario == "outside_forecast_window" else 0)
+    rainy_date = (today + timedelta(days=1)).isoformat()
+    draft = itinerary(days=2)
+    roles, weather_calls, reverse_calls = [], [], []
+
+    def provider(request):
+        if request.url.path.endswith("/geocode/regeo"):
+            reverse_calls.append(request.url.params["location"])
+            return httpx2.Response(
+                200,
+                json={
+                    "status": "1",
+                    "regeocode": {"addressComponent": {"adcode": "310101"}},
+                },
+            )
+        if request.url.path.endswith("/weatherInfo"):
+            weather_calls.append((request.url.params["city"], request.url.params["extensions"]))
+            if scenario == "unavailable":
+                return httpx2.Response(403)
+            return httpx2.Response(
+                200,
+                json={
+                    "status": "1",
+                    "forecasts": [
+                        {
+                            "adcode": "310101",
+                            "reporttime": f"{today.isoformat()} 08:00:00",
+                            "casts": [
+                                {
+                                    "date": (today + timedelta(days=2)).isoformat(),
+                                    "dayweather": "晴",
+                                },
+                                {"date": rainy_date, "dayweather": "小雨", "nightweather": "阴"},
+                            ],
+                        }
+                    ],
+                },
+            )
+        if request.url.host != "api.deepseek.com":
+            response = map_response(request)
+            body = response.json()
+            for place in body.get("pois", []):
+                place.update(adcode="" if scenario == "rain" else "310101", adname="黄浦区")
+            return httpx2.Response(200, json=body)
+        body = json.loads(request.content)
+        tool = body["tools"][0]["function"]["name"]
+        roles.append(tool)
+        prompt = json.loads(body["messages"][-1]["content"])
+        weather = prompt["queried_data"]["weather_forecast"]
+        assert "室内" in json.dumps(body, ensure_ascii=False) and "天气" in json.dumps(
+            body, ensure_ascii=False
+        )
+        if scenario == "rain":
+            assert weather["status"] == "available"
+            assert weather["days"] == [
+                {"day": 2, "date": rainy_date, "dayweather": "小雨", "nightweather": "阴"}
+            ]
+            assert weather["missing_dates"] == [today.isoformat()]
+        else:
+            assert weather["status"] == scenario
+            assert weather["days"] == []
+        if tool == "plan_skeleton":
+            return reply(tool, skeleton_for(draft))
+        if tool == "review_report":
+            return reply(tool, {"summary": "合成校验通过", "suggestions": []})
+        return reply(tool, packet(draft, queries=[]))
+
+    result = await run_plan(
+        requirements(date=start.isoformat(), days=2),
+        "deepseek",
+        configured(),
+        transport=httpx2.MockTransport(provider),
+    )
+    assert result["outcome"] == "ready", (result["error"], result["issues"])
+    assert roles == ["plan_skeleton", "draft_proposal", "review_report"]
+    assert len(reverse_calls) == int(scenario == "rain")
+    assert weather_calls == ([] if scenario == "outside_forecast_window" else [("310101", "all")])
+    assert result["weather_forecast"]["status"] == ("available" if scenario == "rain" else scenario)
 
 
 @pytest.mark.parametrize("too_short", [False, True])
@@ -93,7 +178,7 @@ async def test_program_checks_missing_route_without_asking_the_model_for_queries
     assert (inferred["query"]["destination_id"], inferred["data"]["duration_minutes"]) == ("p1", 5)
 
 
-async def test_closed_required_visit_reports_replacement_and_rejects_third_choice():
+async def test_closed_required_visit_can_use_the_third_choice_without_an_extra_revision():
     original = itinerary()
     revision = 0
 
@@ -118,21 +203,16 @@ async def test_closed_required_visit_reports_replacement_and_rejects_third_choic
             return reply(tool, {"facts": [answer]})
         if tool == "review_report":
             assert prompt["closed_visit_replacements"] == [
-                {"original_place_id": "p0", "day": 1, "replacement_place_id": "p1"}
+                {"original_place_id": "p0", "day": 1, "replacement_place_id": "p3"}
             ]
-            assert prompt["opening_checks"][0]["place_id"] == "p1"
             return reply(tool, {"summary": "合成校验通过", "suggestions": []})
         if prompt["task"] == "first_draft":
             return reply(tool, packet(original, needs=gap()["needs"]))
         revision += 1
-        place_id = ("p1", "p2", "p3", "p1")[revision - 1]
+        assert "visit_replacements" not in prompt
+        place_id = ("p1", "p2", "p3")[revision - 1]
         draft = itinerary()
         draft["stops"][0]["place_id"] = place_id
-        if revision == 4:
-            assert prompt["visit_replacements"]["p0"]["count"] == 2
-            assert any(
-                issue["code"] == "visit_replacement_limit" for issue in prompt["validation_issues"]
-            )
         needs = gap(place_id=place_id)["needs"] if revision <= 2 else []
         return reply(tool, phase_packet(prompt, draft, queries=route_queries(draft), needs=needs))
 
@@ -143,8 +223,62 @@ async def test_closed_required_visit_reports_replacement_and_rejects_third_choic
         transport=httpx2.MockTransport(provider),
     )
     assert result["outcome"] == "ready", (result["error"], result["issues"])
-    assert result["visit_replacement_counts"] == {"p0": 2}
-    assert revision == 4
+    assert result["itinerary"]["stops"][0]["place_id"] == "p3"
+    assert revision == 3
+
+
+async def test_multiple_optional_changes_need_no_replacement_mapping(monkeypatch):
+    monkeypatch.delenv("TRIPWEAVE_EVIDENCE_FIRST")
+    original = itinerary()
+    original["stops"].append(
+        {
+            **original["stops"][0],
+            "place_id": "p1",
+            "start_time": "13:00",
+            "end_time": "14:00",
+        }
+    )
+    revised = {
+        **original,
+        "stops": [
+            {**stop, "place_id": place}
+            for stop, place in zip(original["stops"], ("p2", "p3"), strict=True)
+        ],
+    }
+    revisions = []
+
+    def provider(request):
+        if request.url.host != "api.deepseek.com":
+            return map_response(request)
+        if request.url.path.endswith("/tools/search"):
+            return sources("2026-11-21当天闭馆，暂停对外开放。")
+        body = json.loads(request.content)
+        tool = body["tools"][0]["function"]["name"]
+        prompt = json.loads(body["messages"][-1]["content"])
+        if tool == "plan_skeleton":
+            return reply(tool, skeleton_for(original))
+        if tool == "research_search_plan":
+            return search_plan_reply(body)
+        if tool == "research_report":
+            return reply(tool, {"facts": [fact(value="当天闭馆", closed=True, windows=[])]})
+        if tool == "review_report":
+            assert prompt["draft"] == revised
+            assert prompt["program_issues"] == []
+            return reply(tool, {"summary": "合成校验通过", "suggestions": []})
+        if prompt["task"] == "first_draft":
+            return reply(tool, packet(original, queries=[], needs=gap()["needs"]))
+        revisions.append(prompt["validation_issues"])
+        return reply(tool, phase_packet(prompt, revised, queries=[]))
+
+    result = await run_plan(
+        requirements(),
+        "deepseek",
+        configured(),
+        transport=httpx2.MockTransport(provider),
+    )
+    assert result["outcome"] == "ready", (result["error"], result["issues"])
+    assert len(revisions) == 1
+    assert result["itinerary"] == revised
 
 
 @pytest.mark.parametrize("second_day_closed", [False, True])

@@ -38,7 +38,7 @@ def decision(identifier="pace-1", action="decline", reason="原案仅游玩一�
     return {"suggestion_id": identifier, "action": action, "reason": reason}
 
 
-async def negotiate(*, reports=None, response=None, req=None, limit=6, repair=None):
+async def negotiate(*, reports=None, response=None, req=None, limit=6, repair=None, initial=None):
     """Explicitly respond to each role; do not use the old approve-review wrapper."""
     calls, reviews = [], []
     reports = reports if reports is not None else [report()]
@@ -71,7 +71,7 @@ async def negotiate(*, reports=None, response=None, req=None, limit=6, repair=No
             )
         assert names == {"draft_proposal"}
         context = json.loads(body["messages"][-1]["content"])
-        plan = repair if repair and context["validation_issues"] else itinerary()
+        plan = repair if repair and context["validation_issues"] else initial or itinerary()
         queries = (
             None
             if context["task"] == "first_draft"
@@ -180,6 +180,30 @@ async def test_explained_decline_can_be_accepted_without_changing_any_stop():
     assert result["review"]["planner_response"]["decisions"] == response["decisions"]
     assert result["review"]["final"] == report()
     assert len(calls) == 5 and len(reviews) == 2
+
+
+async def test_review_response_can_apply_linked_dates_in_one_patch():
+    original = itinerary(days=2)
+    revised = deepcopy(original)
+    revised["stops"][0]["place_id"] = "p1"
+    revised["stops"][1]["place_id"] = "p0"
+    result, calls, reviews = await negotiate(
+        initial=original,
+        req=requirements(days=2),
+        reports=[report(suggestion(proposed_change="将第一天的景点换到第二天。")), report()],
+        response={
+            "decisions": [decision(action="revise")],
+            "scope_reason": "对调两天景点，第二天仍保留完整的游览安排。",
+            "revised_itinerary": revised,
+        },
+    )
+    assert result["outcome"] == "ready", result
+    assert result["itinerary"] == revised
+    assert len(calls) == 5 and len(reviews) == 2
+    assert any(
+        event["event"] == "revision_scope_expanded" and event["days"] == [1, 2]
+        for event in result["trace"]
+    )
 
 
 async def test_unresolved_disagreement_retains_both_positions_and_draft():

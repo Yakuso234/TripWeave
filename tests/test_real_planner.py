@@ -54,6 +54,7 @@ def configured():
         _env_file=None,
         api_key="test-key-not-real",
         amap_api_key="test-map-key",
+        assisted_planning=False,
         run_timeout=30,
         max_requests=6,
         max_candidates=3,

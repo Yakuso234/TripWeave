@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError, model_valid
 
 from .domain import Itinerary, Requirements, Stop, StopKind
 from .maps import transport_allowed
+from .planning_assist import AssistDecision, AssistRequest
 from .planning_contracts import Contract, PlaceId, PlanningNeed, ResearchField
 
 Reason = Annotated[str, Field(min_length=1, max_length=300)]
@@ -69,6 +70,8 @@ class EvidenceRequests(Contract):
     information_needs: list[PlanningNeed] = Field(max_length=5)
     research_rejections: list[ResearchRejection] = Field(default_factory=list, max_length=15)
     assumptions: list[Annotated[str, Field(min_length=1, max_length=300)]] = Field(max_length=10)
+    assist_requests: list[AssistRequest] = Field(default_factory=list, max_length=2)
+    assist_decisions: list[AssistDecision] = Field(default_factory=list, max_length=8)
 
 
 class DraftProposal(EvidenceRequests):
@@ -88,6 +91,7 @@ class SkeletonProposal(Contract):
     stops: list[SkeletonStop] = Field(min_length=1, max_length=56)
     query_requests: list[QueryRequest] = Field(max_length=24)
     information_needs: list[PlanningNeed] = Field(max_length=5)
+    assist_requests: list[AssistRequest] = Field(default_factory=list, max_length=2)
 
 
 class DayReplacement(Contract):
@@ -129,6 +133,28 @@ def hotel_revision_days(req: Requirements) -> set[int]:
     if req.hotel_id or not req.hotel_nights:
         return set()
     return set(range(1, req.hotel_nights + 2))
+
+
+def linked_revision_days(
+    req: Requirements,
+    original: Itinerary,
+    patch: ItineraryPatch,
+    default_days: set[int],
+    reason: str | None,
+    requested_days: Iterable[int] = (),
+) -> set[int]:
+    proposed_days = {item.day for item in patch.days} | set(requested_days)
+    if proposed_days - set(range(1, req.days + 1)):
+        raise DraftPatchError("局部修订包含旅行日期之外的安排，原草稿已保留。")
+    automatic_days = (
+        hotel_revision_days(req)
+        if patch.hotel_id and patch.hotel_id != original.hotel_id
+        else set()
+    )
+    extra = proposed_days - default_days - automatic_days
+    if extra and not (reason and reason.strip()):
+        raise DraftPatchError("局部修订范围之外的日期须说明联动原因，原草稿已保留。")
+    return extra
 
 
 def apply_itinerary_patch(
@@ -368,10 +394,13 @@ def check_draft_identity(
     for index, stop in enumerate(ordered):
         if stop.kind == "luggage_dropoff":
             if stop.place_id in stored:
+                dropoff_day = stored[stop.place_id]
                 fail(
                     "luggage_double_dropoff",
-                    "同一地点的行李尚未取回，请核对重复寄存。",
+                    f"第{dropoff_day}天在同一地点寄存的行李尚未取回。"
+                    "如持续寄存，删掉后一次寄存；如入住时取回，先安排取回再重新寄存。",
                     day=stop.day,
+                    related_days=sorted({dropoff_day, stop.day}),
                 )
             else:
                 stored[stop.place_id] = stop.day

@@ -130,3 +130,34 @@ section.summary-card{position:static}
 /* Saved execution drafts remain separate from acceptable itinerary candidates. */
 .saved-run{padding:18px 0;border-top:1px solid var(--line,#e7ebe6)}.saved-run h4{margin-bottom:6px}.saved-draft{margin-top:16px}.saved-draft ol,.query-records{padding-left:22px}.saved-draft li,.query-records li{margin:12px 0;overflow-wrap:anywhere}.saved-draft p,.query-records p{margin:7px 0}.planning-runs .tag{margin-right:6px}
 .strict-choice{display:flex;align-items:center;gap:8px;font-size:.82rem;color:var(--muted);margin:4px 0 16px}.strict-choice input{width:17px;height:17px;min-height:0;accent-color:#245c49}.extra-requirements{border-top:1px solid #e4e8df;padding-top:18px;margin-top:22px}.preference-deviations{margin-top:20px;border-left:3px solid #b58a43}.preference-deviations li{margin-bottom:8px}
+
+.daily-plan { margin-top: 24px; }
+.itinerary-summary { padding: 18px 24px; }
+.itinerary-summary > .section-title { margin: 0 0 12px; flex-wrap: wrap; gap: 8px; }
+.itinerary-summary > .notice { margin-bottom: 0; }
+.daily-plan h2 { margin-bottom: 6px; }
+.daily-plan .day-tabs { margin: 12px 0; }
+.timeline, .stop > :last-child { min-width: 0; overflow-wrap: anywhere; }
+.ticket-task {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper);
+}
+.ticket-task p { margin: 0; }
+.ticket-links { overflow-wrap: anywhere; }
+.ticket-task .ticket-links { margin-top: 4px; }
+.ticket-task .ticket-actions { margin: 8px 0 0; }
+.ticket-confirmation { grid-column: 1 / -1; min-width: 0; }
+.ticket-confirmation .btn { display: block; margin-top: 8px; }
+.itinerary-diagnostics { margin: 20px 0; min-width: 0; overflow-wrap: anywhere; }
+.itinerary-diagnostics > summary { color: var(--green); font-weight: 600; cursor: pointer; }
+
+@media (max-width: 740px) {
+  .itinerary-summary { padding: 16px 18px; }
+  .daily-plan .itinerary-layout { grid-template-columns: minmax(0, 1fr); }
+  .daily-plan .stop { grid-template-columns: 55px minmax(0, 1fr); }
+  .ticket-actions .btn, .ticket-confirmation .btn { min-height: 44px; white-space: normal; }
+  .visit-constraint { min-width: 0; }
+}

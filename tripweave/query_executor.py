@@ -5,6 +5,7 @@ Cached evidence is normal reuse; the caller decides whether a whole unchanged
 draft and repeated query batch represents lack of progress.
 """
 
+import asyncio
 from copy import deepcopy
 from time import monotonic
 from unicodedata import normalize
@@ -71,6 +72,9 @@ class QueryExecutor:
     def __init__(self, req, maps, trace, *, allowed_queries=()):
         self.req, self.maps, self.trace = req, maps, trace
         self.cache = {}
+        self.candidate_cache = {}
+        self.candidate_lock = asyncio.Lock()
+        self.advice_hotels = {}
         self.allowed_place_ids = set(maps.places)
         self.allowed_queries = {
             _name(query)
@@ -179,6 +183,48 @@ class QueryExecutor:
                     "只能查找用户明确要求或本次修订明确新增的地点，不能扩展搜索目标。",
                 )
         return None
+
+    async def advice_candidates(self, anchor_id, category, keywords):
+        """Discover same-city alternatives without loosening exact place search."""
+        if not self._known(anchor_id):
+            return {"status": "unknown_anchor", "options": []}
+        key = anchor_id, category, _name(keywords)[:40]
+        types = {"attraction": "110000|140000", "meal": "050000", "hotel": "100000"}
+        async with self.candidate_lock:
+            if key not in self.candidate_cache:
+                try:
+                    options = await self.maps.nearby(
+                        self.maps.places[anchor_id],
+                        types=types[category],
+                        keywords=key[2],
+                        radius=1600,
+                    )
+                except MapError:
+                    return {"status": "unavailable", "options": []}
+                same_city = [place for place in options if self._same_city(place)]
+                self.allowed_place_ids.update(place["id"] for place in same_city)
+                if category == "hotel":
+                    self.advice_hotels.update((place["id"], place) for place in same_city)
+                self.candidate_cache[key] = [_project(place, PLACE_FIELDS) for place in same_city]
+        return {"status": "ok", "options": self.candidate_cache[key]}
+
+    async def advice_route(self, origin_id, destination_id, mode):
+        query = {
+            "kind": "route",
+            "origin_id": origin_id,
+            "destination_id": destination_id,
+            "transport": mode,
+            "reason": "核对体验备选的接驳",
+        }
+        if invalid := self._validate(query):
+            return {"status": invalid[0]}
+        try:
+            route = await self.maps.route(
+                self.maps.places[origin_id], self.maps.places[destination_id], self.req.city, mode
+            )
+        except MapError:
+            return {"status": "unavailable"}
+        return {"status": "ok", "route": _project(route, ROUTE_FIELDS)}
 
     async def execute(self, queries, *, phase="evidence", model_round=None):
         """Return per-query outcomes and whether previously unseen evidence arrived.

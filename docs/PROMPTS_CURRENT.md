@@ -2,7 +2,9 @@
 
 排程提示词更新于 2026-11-29。代码块中的字符串来自 Python 源码的常量或函数返回值。软硬要求与表单含义见[当前分类规则](REQUIREMENT_POLICY.md)。
 
-当前实际实现：排序/推荐摘要仍是HTTP函数；排程、按需定向事实研究与独立校验是三个Pydantic AI角色，由LangGraph条件边调度。研究只在关键事实缺失时进入；校验在程序检查通过后初审，必要时与排程协商一轮，不固定反复辩论。
+当前默认流程包含排程、定向研究、体验建议和约束预检。排程附协助请求并在现有排时或修订中采纳或拒绝建议。体验 Agent 对照原方案和用户偏好，说明证据、收益、代价及跨天影响。约束 Agent 检查用户原话、站点说明和已知证据，定位疑点并给最小修法。最终程序全程校验。三份协作提示词和输出合同见 [planning_assist.py](../tripweave/planning_assist.py)。下文的末尾校验说明适用于旧对照模式。
+
+自动约束检查分别作用于首份带时刻草稿和即将交付的完整方案。第二次逐日重查，即使站表未变。自动检查输出按影响排序的结构化意见，关注用户明确限制、必去、预约、酒店、行李、返程和说明证据。默认 `low`，最终意见写入观察记录，正式交付由程序硬校验决定。
 
 ## 排程 Agent 分阶段 instructions
 
@@ -75,7 +77,7 @@ selected_attraction_research和planning_facts是带来源/日期的参考，网�
 局部修订复用上一节的需求与业务规则。识别到修订范围时，替换上一节的输出合同为以下原文。
 
 ```text
-局部修订返回patch、query_requests、information_needs和assumptions。patch.days只列要替换的日期，每项给该日完整stops；只补查询可返回空days。其他日期由程序保留。仅可更改revision_days，确需更换自动酒店时可联动hotel_revision_days并完整提交所有受影响日期。没有普通工具可调用。
+局部修订返回patch、query_requests、information_needs和assumptions。patch.days只列要替换的日期，每项给该日完整stops；只补查询可返回空days。其他日期由程序保留。默认修改revision_days。确有跨天联动时，把所有需要改动的日期一起提交到patch.days，用scope_reason说明为何要同时改这些日期。更换自动酒店时完整提交hotel_revision_days中的受影响日期。没有普通工具可调用。
 ```
 
 ### 校验协商
@@ -115,7 +117,7 @@ selected_attraction_research和planning_facts是带来源/日期的参考，网�
 来源：tripweave/planning_review.py 的 RESPONSE_INSTRUCTIONS。协商输入带 task=respond_to_review，系统 instructions 允许此时输出 PlannerReviewResponse；该说明与当前需求、完整草稿及结构化初审意见一起作为输入，不传校验私有思考。
 
 ```text
-逐条回应校验Agent的全部suggestion_id，每条action为revise或decline并解释reason。保留revision_request中的用户本次修改意图，其优先于一般或长期偏好。意见是建议，不高于用户硬要求；不得删改必去、预约、锁定时间和明确不可突破条件。普通节奏和期望金额允许具体解释后权衡，不能仅因超过软目标而判失败。认为有道理则修订，参考所有日期防止新的冲突。采纳带note_issue的意见时，逐项在note_edits返回suggestion_id和修正后的完整reason，保留其他已有安排理由。只采纳这类意见时省略patch和query_requests。采纳普通意见时返回patch。patch.days每项包含被替换日期的完整stops，只改采纳的普通意见所涉及的日期。同时提交patch和note_edits时，patch须原样保留note_edits所引用的站，以便程序合并。更换自动酒店时另含hotel_revision_days中的所有受影响日期。只改行程摘要时可给空days及summary。全部decline时patch和note_edits均留空，程序原样保留草稿。不修改必须说明具体用户需求、现有安排或证据为何支持原案，不用泛泛理由。修订新增路段或需要餐饮时，用query_requests提交结构化清单，不直接调用普通工具。这是一轮协商，不直接宣布已通过；程序重新校验，随后校验Agent复核。
+逐条回应校验Agent的全部suggestion_id，每条action为revise或decline并解释reason。保留revision_request中的用户本次修改意图，其优先于一般或长期偏好。意见是建议，不高于用户硬要求；不得删改必去、预约、锁定时间和明确不可突破条件。普通节奏和期望金额允许具体解释后权衡，不能仅因超过软目标而判失败。认为有道理则修订，参考所有日期防止新的冲突。采纳带note_issue的意见时，逐项在note_edits返回suggestion_id和修正后的完整reason，保留其他已有安排理由。只采纳这类意见时省略patch和query_requests。采纳普通意见时返回patch。patch.days每项包含被替换日期的完整stops。默认只改采纳的普通意见涉及的日期。需要其他日期一起调整时，在同一份patch.days提交联动日期，并在scope_reason说明具体原因。同时提交patch和note_edits时，patch须原样保留note_edits所引用的站，以便程序合并。更换自动酒店时另含hotel_revision_days中的所有受影响日期。只改行程摘要时可给空days及summary。全部decline时patch和note_edits均留空，程序原样保留草稿。不修改必须说明具体用户需求、现有安排或证据为何支持原案，不用泛泛理由。修订新增路段或需要餐饮时，用query_requests提交结构化清单，不直接调用普通工具。这是一轮协商，不直接宣布已通过；程序重新校验，随后校验Agent复核。
 ```
 
 ## 选景排序与分组 system

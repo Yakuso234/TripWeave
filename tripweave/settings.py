@@ -22,6 +22,14 @@ class Settings(BaseSettings):
     amap_api_key: SecretStr | None = None
     base_url: str = Field(default="https://api.deepseek.com", validation_alias="LLM_BASE_URL")
     model: str = Field(default="deepseek-flash", validation_alias="LLM_MODEL")
+    planner_model: str | None = Field(default=None, validation_alias="TRIPWEAVE_PLANNER_MODEL")
+    experience_model: str | None = Field(
+        default=None, validation_alias="TRIPWEAVE_EXPERIENCE_MODEL"
+    )
+    constraint_model: str | None = Field(
+        default=None, validation_alias="TRIPWEAVE_CONSTRAINT_MODEL"
+    )
+    assisted_planning: bool = Field(default=True, validation_alias="TRIPWEAVE_ASSISTED_PLANNING")
     evidence_first: bool = Field(default=True, validation_alias="TRIPWEAVE_EVIDENCE_FIRST")
     planner_effort: Literal["low", "high", "max"] = Field(
         default="high", validation_alias="TRIPWEAVE_PLANNER_EFFORT"
@@ -61,6 +69,19 @@ class Settings(BaseSettings):
         if cap is not None:
             result["max_tokens"] = cap
         return result
+
+    def model_for(self, role: str) -> str:
+        if role in {"experience", "constraint"}:
+            return getattr(self, f"{role}_model") or self.planner_model or self.model
+        return (self.planner_model or self.model) if role == "planner" else self.model
+
+    def thinking_configuration(self) -> dict:
+        efforts = {"planner": self.planner_effort, "research": self.research_effort}
+        if self.assisted_planning:
+            efforts.update(experience="dynamic", constraint="dynamic")
+        else:
+            efforts["reviewer"] = self.reviewer_effort
+        return {role: {"enabled": True, "effort": effort} for role, effort in efforts.items()}
 
     @property
     def configured(self) -> bool:

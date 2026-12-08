@@ -1163,6 +1163,8 @@ test('unverified ticket status remains distinct from user-supplied reservation f
   candidate.mode='deepseek';
   const pending=h.itinerary();
   assert.match(pending,/出发前确认该场次余票/);
+  assert.ok(pending.indexOf('id="daily-plan-heading"') < pending.indexOf('class="card itinerary-diagnostics"'));
+  assert.doesNotMatch(pending,/class="card itinerary-diagnostics" open/);
   assert.match(pending,/data-action="confirm-ticket"/);
   assert.match(pending,/https:\/\/example.org\/tickets/);
   assert.doesNotMatch(pending,/javascript:/);
@@ -1170,6 +1172,46 @@ test('unverified ticket status remains distinct from user-supplied reservation f
   candidate.ticket_checks[0].confirmed=true;
   assert.match(h.itinerary(),/你已确认该场次有票/);
   assert.doesNotMatch(h.itinerary(),/data-action="confirm-ticket"/);
+});
+
+test('a required ticket shows the tentative schedule and a way to change an unavailable slot', () => {
+  const h=harness();
+  const plan=h.S.candidate, stop=plan.itinerary.stops[0];
+  Object.assign(plan,{mode:'deepseek',outcome:'needs_information',status:'conflict',draft:plan.itinerary,
+    itinerary:null,issues:[{category:'missing_fact',missing_fields:['ticket_availability'],day:stop.day,
+      place_id:stop.place_id,start_time:stop.start_time,message:'请先核实场次。'}],
+    ticket_checks:[{day:stop.day,place_id:stop.place_id,start_time:stop.start_time,required:true,
+      confirmed:false,sources:[{url:'https://example.org/tickets',title:'入场资料'}]}]});
+  const html=h.itinerary();
+  assert.match(html,/每日草稿 · 待补资料/);
+  assert.match(html,/已确认 09:10 入场时段有票/);
+  assert.match(html,/data-action="adjust-visit-times"/);
+  assert.match(html,/data-action="accept"[^>]*disabled/);
+  assert.doesNotMatch(html,/data-action="confirm-ticket"/);
+  h.actions['adjust-visit-times']();
+  assert.equal(h.S.page,'preferences');
+  assert.equal(h.S.step,3);
+});
+
+test('recording a ticket in a ready candidate keeps the selected day', async () => {
+  const h=harness();
+  const plan=h.S.candidate;
+  h.S.page='itinerary';
+  h.S.day=2;
+  h.S.config.map_configured=h.S.config.model_configured=false;
+  const check={day:2,place_id:'p',start_time:'11:00',confirmed:false};
+  Object.assign(plan,{mode:'deepseek',ticket_checks:[check]});
+  const calls=[];
+  h.context.fetch=async (url,options) => {
+    calls.push({url,body:JSON.parse(options.body)});
+    return {ok:true,json:async()=>({...plan,id:'updated',ticket_checks:[{...check,confirmed:true}]})};
+  };
+  await h.actions['confirm-ticket']({dataset:{ticketIndex:'0'}});
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].body.supplied_facts[0].day,2);
+  assert.equal(h.S.day,2);
+  assert.equal(h.S.candidate.ticket_checks[0].confirmed,true);
+  assert.match(h.elements.get('toast').textContent,/票务确认已保存/);
 });
 
 
@@ -1198,4 +1240,21 @@ test('completion-first budgets show omitted caps without null or a false zero', 
   const settings=h.elements.get('app').innerHTML;
   assert.match(settings,/不设本地上限/);
   assert.match(settings,/600 秒/);
+});
+
+test('assisted planning shows decisions without imposing the historical review gate', () => {
+  const h=harness();observedCalls(h);
+  h.S.candidate.planning_protocol='evidence_first';
+  h.S.candidate.review=null;
+  h.S.candidate.assist_suggestions=[
+    {role:'experience',status:'adopted',applied_to_final:true,change:'改到同区展馆'},
+    {role:'constraint',status:'declined',change:'修改交通说明',decision_reason:'路线表已有依据'},
+  ];
+  h.S.candidate.usage_observation.model_calls[1].role='constraint';
+  const html=h.itinerary();
+  assert.match(html,/查看体验与约束建议/);
+  assert.match(html,/体验 · 已采纳/);
+  assert.match(html,/约束预检 · 已拒绝/);
+  assert.doesNotMatch(html,/行程校验与协商/);
+  assert.equal(h.canAccept(),true);
 });

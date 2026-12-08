@@ -2,7 +2,7 @@
 
 import asyncio
 import math
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from unicodedata import normalize
 from urllib.parse import urlsplit
 
@@ -55,6 +55,7 @@ class MapClient:
         self.interval = interval
         self.next_request_at = 0.0
         self.request_slot = asyncio.Lock()
+        self.route_locks = {}
 
     async def request(self, path: str, params: dict) -> dict:
         for attempt in range(2):
@@ -113,6 +114,52 @@ class MapClient:
                 raise MapError(f"高德 {path} 请求失败，错误码 {code}。请检查 Web 服务 Key 与权限")
             return body
         raise MapError("地图请求未完成")
+
+    async def administrative_code(self, place: dict) -> str:
+        body = await self.request(
+            "/v3/geocode/regeo",
+            {"location": f"{place['longitude']},{place['latitude']}", "extensions": "base"},
+        )
+        regeocode = body.get("regeocode")
+        address = regeocode.get("addressComponent") if isinstance(regeocode, dict) else None
+        code = address.get("adcode") if isinstance(address, dict) else None
+        return code if isinstance(code, str) else ""
+
+    async def weather_forecast(self, adcode: str) -> dict | None:
+        body = await self.request("/v3/weather/weatherInfo", {"city": adcode, "extensions": "all"})
+        forecasts = body.get("forecasts")
+        if not isinstance(forecasts, list):
+            return None
+        forecast = next(
+            (item for item in forecasts if isinstance(item, dict) and item.get("adcode") == adcode),
+            None,
+        )
+        if not forecast or not isinstance(forecast.get("casts"), list):
+            return None
+        fields = ("dayweather", "nightweather", "daytemp", "nighttemp", "daypower", "nightpower")
+        days = {}
+        for cast in forecast["casts"]:
+            if not isinstance(cast, dict) or not isinstance(cast.get("date"), str):
+                continue
+            try:
+                forecast_date = date.fromisoformat(cast["date"]).isoformat()
+            except ValueError:
+                continue
+            details = {
+                key: cast[key].strip()
+                for key in fields
+                if isinstance(cast.get(key), str) and 0 < len(cast[key].strip()) <= 24
+            }
+            if details.get("dayweather") or details.get("nightweather"):
+                days[forecast_date] = details
+        if not days:
+            return None
+        issued_at = forecast.get("reporttime")
+        return {
+            "adcode": adcode,
+            "issued_at": issued_at if isinstance(issued_at, str) and len(issued_at) <= 32 else None,
+            "days": days,
+        }
 
     def normalize(self, raw: dict) -> dict | None:
         if not isinstance(raw, dict):
@@ -200,16 +247,19 @@ class MapClient:
         )
         return self.read_places(data, path=path)
 
-    async def nearby(self, center: dict) -> list[dict]:
+    async def nearby(
+        self, center: dict, *, types: str = "050000", keywords: str = "", radius: int = 800
+    ) -> list[dict]:
         path = "/v3/place/around"
         data = await self.request(
             path,
             {
                 "location": f"{center['longitude']},{center['latitude']}",
-                "types": "050000",
-                "radius": 800,
+                "types": types,
+                "radius": radius,
                 "offset": 3,
                 "sortrule": "distance",
+                **({"keywords": keywords} if keywords else {}),
             },
         )
         return self.read_places(data, path=path)
@@ -233,6 +283,12 @@ class MapClient:
         return next(iter(exact.values()))
 
     async def route(self, a: dict, b: dict, city: str, mode: str) -> dict:
+        key = a["id"], b["id"], mode
+        lock = self.route_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            return await self._route(a, b, city, mode)
+
+    async def _route(self, a: dict, b: dict, city: str, mode: str) -> dict:
         key = (a["id"], b["id"], mode)
         known = cached_route(self.cache, a["id"], b["id"], mode)
         if known is not None:

@@ -13,7 +13,7 @@ from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.usage import UsageLimits
 
 from .domain import Itinerary
-from .draft_contracts import ItineraryPatch, QueryRequest
+from .draft_contracts import ItineraryPatch, QueryRequest, Reason
 from .pacing import REQUIREMENT_POLICY
 from .planning_contracts import Contract
 from .planning_prompts import planner_instructions
@@ -79,6 +79,7 @@ class StopNoteEdit(Contract):
 class PlannerReviewResponse(Contract):
     decisions: list[ReviewDecision] = Field(min_length=1, max_length=5)
     patch: ItineraryPatch | None = None
+    scope_reason: Reason | None = Field(default=None, exclude_if=lambda value: value is None)
     note_edits: list[StopNoteEdit] = Field(
         default_factory=list, max_length=5, exclude_if=lambda value: not value
     )
@@ -105,6 +106,7 @@ REVIEW_INSTRUCTIONS = (
     "同一站的纯说明问题合为一条。要改该站时刻或实际行程时，合为一条普通意见，省略note_issue。"
     "①用户不可突破的条件，尤其notes/custom_*及本轮revision_request中的语义限制。"
     "②完整多天安排的实际体验。对照preference_deviations和review_focus，检查正餐、休息、游玩强度。"
+    "结合weather_forecast核对明显不适宜天气下的户外安排和室内备选；预报缺失或普通小雨不单独构成返修理由。"
     "普通交通缓冲不足5分钟仅作轻量建议，单独不构成修订理由；上界不能写成实际缓冲。"
     "希望少赶路且全天交通明显超过期望并伴有多段实际缓冲偏紧时，用已查alternative_routes核对可选绕路或可移前的等待。"
     "有依据才建议改，保留必去停留、正餐与休息。"
@@ -133,7 +135,8 @@ RESPONSE_INSTRUCTIONS = (
     "认为有道理则修订，参考所有日期防止新的冲突。采纳带note_issue的意见时，"
     "逐项在note_edits返回suggestion_id和修正后的完整reason，保留其他已有安排理由。"
     "只采纳这类意见时省略patch和query_requests。采纳普通意见时返回patch。"
-    "patch.days每项包含被替换日期的完整stops，只改采纳的普通意见所涉及的日期。"
+    "patch.days每项包含被替换日期的完整stops。默认只改采纳的普通意见涉及的日期。"
+    "需要其他日期一起调整时，在同一份patch.days提交联动日期，并在scope_reason说明具体原因。"
     "同时提交patch和note_edits时，patch须原样保留note_edits所引用的站，以便程序合并。"
     "更换自动酒店时另含hotel_revision_days中的所有受影响日期。只改行程摘要时可给空days及summary。"
     "全部decline时patch和note_edits均留空，程序原样保留草稿。"
@@ -266,6 +269,8 @@ def compact_review_context(context):
         },
         "planning_facts": facts,
     }
+    if "weather_forecast" in data:
+        compact_data["weather_forecast"] = data["weather_forecast"]
     selected = (data.get("selected_attraction_research") or {}).get("selected", [])
     if selected:
         compact_data["selected_attraction_research"] = {

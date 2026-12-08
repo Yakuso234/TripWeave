@@ -412,7 +412,7 @@ function usagePanel(plan) {
   const progress = (label, actual, limit, unit) => `<div class="usage-progress"><span>${label} <strong>${number(actual)} / ${limit === null ? '不设本地上限' : number(limit)} ${unit}</strong></span>${valid(actual) && valid(limit) && limit > 0 ? `<progress max="${limit}" value="${Math.min(actual,limit)}" aria-label="${label}"></progress>` : ''}</div>`;
   const reason = {stop:'正常结束',tool_calls:'调用工具 / 结构化结果',function_call:'调用工具',length:'触及长度限制',content_filter:'内容过滤',insufficient_system_resource:'供应商资源不足',other:'其他结束原因'};
   return `<section class="card usage-panel"><div class="section-title"><h2>模型用量与预算</h2>${tag('本轮规划')}</div>
-    <p class="muted small">${esc(plan.model || '模型未记录')} · 仅统计这次规划及内部研究、校验协商、工具往返与修订；不包含之前的选景推荐。</p>
+    <p class="muted small">${esc(plan.model || '模型未记录')} · 统计本轮排程、研究、检查和工具往返。不包含之前的选景推荐。</p>
     <div class="usage-totals">${[['模型请求',requests],['输入 tokens'+(partial?'（已记录）':''),input],['输出 tokens'+(partial?'（已记录）':''),output],['合计 tokens'+(partial?'（已记录）':''),total]].map(([label,value])=>`<div><span>${label}</span><strong>${number(value)}</strong></div>`).join('')}</div>
     ${valid(total) && total > 0 ? `<div class="usage-stack" role="img" aria-label="输入${input}、输出${output} tokens"><span style="width:${input/total*100}%"></span><span style="width:${output/total*100}%"></span></div><p class="small muted">输入占 ${Math.round(input/total*100)}% · 输出占 ${Math.round(output/total*100)}%（这是用量构成，不是预算百分比）</p>` : ''}
     ${costPanel(plan)}
@@ -421,7 +421,7 @@ function usagePanel(plan) {
     ${observation?.usage_complete === false ? '<p class="notice">部分请求未取得完整用量，总量可能不完整；明细中“未返回”不能当作 0。</p>' : ''}
     ${calls.some(call=>call.finish_reason === 'length') ? '<p class="notice">有请求返回 length，输出可能被截断；可能触及输出或上下文长度限制，请结合本轮结果检查。</p>' : ''}
     ${observation ? `<p class="small muted">模型 HTTP 尝试 ${number(observation.model_http_attempts)} 次；SDK 请求数和 HTTP 尝试数在接口错误时可能不同。</p>` : ''}
-    ${calls.length ? `<details><summary>查看每次调用明细（${calls.length}次）</summary><div class="usage-table-wrap"><table class="usage-table"><caption>供应商逐次返回的用量；思考属于输出、缓存命中属于输入，不重复相加。</caption><thead><tr>${['序号 / 角色','输入','输出','思考（输出内）','缓存命中（输入内）','缓存未命中（输入内）','耗时','结束情况','输出上限'].map(label=>`<th scope="col">${label}</th>`).join('')}</tr></thead><tbody>${calls.map(call=>`<tr><th scope="row">${number(call.number)} · ${{planner:'排程',research:'研究',reviewer:'校验'}[call.role] || '未记录'}</th><td>${valid(call.input_tokens)?number(call.input_tokens):'未返回'}</td><td>${valid(call.output_tokens)?number(call.output_tokens):'未返回'}</td><td>${valid(call.reasoning_tokens)?number(call.reasoning_tokens):'未返回'}</td><td>${valid(call.cache_read_tokens)?number(call.cache_read_tokens):'未返回'}</td><td>${valid(call.cache_miss_tokens)?number(call.cache_miss_tokens):'未返回'}</td><td>${valid(call.elapsed_ms)?number(call.elapsed_ms/1000)+'秒':'未记录'}</td><td>${esc(call.status === 'http_error' ? 'HTTP '+number(call.http_status) : call.status === 'no_complete_response' ? '未收到完整响应' : reason[call.finish_reason] || '未返回结束原因')}</td><td>${call.max_output_tokens === null ? '供应商默认' : number(call.max_output_tokens)}</td></tr>`).join('')}</tbody></table></div></details>` : ''}
+    ${calls.length ? `<details><summary>查看每次调用明细（${calls.length}次）</summary><div class="usage-table-wrap"><table class="usage-table"><caption>供应商逐次返回的用量；思考属于输出、缓存命中属于输入，不重复相加。</caption><thead><tr>${['序号 / 角色','输入','输出','思考（输出内）','缓存命中（输入内）','缓存未命中（输入内）','耗时','结束情况','输出上限'].map(label=>`<th scope="col">${label}</th>`).join('')}</tr></thead><tbody>${calls.map(call=>`<tr><th scope="row">${number(call.number)} · ${{planner:'排程',research:'研究',reviewer:'校验',experience:'体验',constraint:'约束预检'}[call.role] || '未记录'}</th><td>${valid(call.input_tokens)?number(call.input_tokens):'未返回'}</td><td>${valid(call.output_tokens)?number(call.output_tokens):'未返回'}</td><td>${valid(call.reasoning_tokens)?number(call.reasoning_tokens):'未返回'}</td><td>${valid(call.cache_read_tokens)?number(call.cache_read_tokens):'未返回'}</td><td>${valid(call.cache_miss_tokens)?number(call.cache_miss_tokens):'未返回'}</td><td>${valid(call.elapsed_ms)?number(call.elapsed_ms/1000)+'秒':'未记录'}</td><td>${esc(call.status === 'http_error' ? 'HTTP '+number(call.http_status) : call.status === 'no_complete_response' ? '未收到完整响应' : reason[call.finish_reason] || '未返回结束原因')}</td><td>${call.max_output_tokens === null ? '供应商默认' : number(call.max_output_tokens)}</td></tr>`).join('')}</tbody></table></div></details>` : ''}
     <p class="muted small">地图请求 ${number(plan.map_calls)} 次 · 定向网页搜索 ${number(plan.research_search_calls)} 次${valid(plan.research_fetch_calls) ? ` · 网页正文读取 ${number(plan.research_fetch_calls)} 次` : ''}（本轮计数）。</p>
     <p class="muted small">总量来自模型 API usage，由 SDK 累加，不按字数估算。历史上下文和工具结果每次发送都会计入输入。用量不等于最终账单，失败响应可能未返回统计。</p>
   </section>`;
@@ -430,7 +430,9 @@ function currentBudgetPanel() {
   const budget = S.config.planning_budget;
   if (!budget) return '';
   const cap = value => value === null ? '不设本地上限' : esc(value ?? '未记录');
-  return `<section class="card usage-panel"><h2>当前规划预算</h2><p>排程、研究、校验三个角色共享 ${cap(budget.max_model_requests)} 次模型请求 / ${cap(budget.run_timeout_seconds)} 秒。</p><p>单次输出：排程 ${cap(budget.planner_max_output_tokens)}、研究 ${cap(budget.research_max_output_tokens)}、校验 ${cap(budget.reviewer_max_output_tokens)} tokens；输入未设硬上限。</p><p class="muted small">每次规划会保存自己的预算和用量，之后修改配置不会改变历史记录。</p></section>`;
+  const roles = budget.assisted_planning ? '排程、研究、体验和约束预检' : '排程、研究、校验三个角色';
+  const reviewer = budget.assisted_planning ? '' : `、校验 ${cap(budget.reviewer_max_output_tokens)}`;
+  return `<section class="card usage-panel"><h2>当前规划预算</h2><p>${roles}共享 ${cap(budget.max_model_requests)} 次模型请求 / ${cap(budget.run_timeout_seconds)} 秒。</p><p>单次输出：排程 ${cap(budget.planner_max_output_tokens)}、研究 ${cap(budget.research_max_output_tokens)}${reviewer} tokens；输入未设硬上限。</p><p class="muted small">每次规划会保存自己的预算和用量，之后修改配置不会改变历史记录。</p></section>`;
 }
 function reviewPanel(plan) {
   const review = plan.review;
@@ -529,7 +531,12 @@ function supplementPanel(plan, requirements) {
     } else if (gap.field === 'reservation_channel') {
       controls = channel;
     } else if (gap.field === 'ticket_availability') {
-      controls = `<label class="small"><input type="checkbox" name="${key}" ${values[key]?'checked':''}> 已确认 ${esc(gap.start_time)} 入场时段有票</label>`;
+      const ticket = plan.ticket_checks?.find(check=>check.place_id===gap.place_id
+        && check.day===gap.day && check.start_time===gap.start_time);
+      const links = ticketCheckLinks(ticket);
+      controls = `<div class="ticket-confirmation"><label class="small"><input type="checkbox" name="${key}" ${values[key]?'checked':''}> 已确认 ${esc(gap.start_time)} 入场时段有票</label>
+        ${links ? `<p class="ticket-links">${links}</p>` : ''}
+        ${button('该场次没票，修改景点时间要求','adjust-visit-times','secondary tiny','type="button"')}</div>`;
     } else if (gap.field === 'last_admission') {
       controls = input('最后可入场的时刻','','time');
     } else {
@@ -615,6 +622,10 @@ function savedDraftDetails(draft, places, title='查看未核实草稿', routeRo
   }).join('');
   return `<details class="saved-draft"><summary>${esc(title)}</summary><p class="notice">以下是过程草稿，时间和事实仍可能待核实，不能直接接受。</p><p>${esc(draft.summary)}</p><ol>${stops}</ol></details>`;
 }
+function ticketCheckLinks(ticket) {
+  return (ticket?.sources || []).filter(source => /^https?:\/\//i.test(source.url))
+    .map(source => `<a href="${esc(source.url)}" target="_blank" rel="noopener noreferrer">${esc(source.title || '资料来源')}</a>`).join(' · ');
+}
 function timelineStop(plan, stops, day, index) {
   const stop = stops[index];
   const place = plan.places?.find(p=>p.id===stop.place_id) || {};
@@ -631,17 +642,18 @@ function timelineStop(plan, stops, day, index) {
     && ['activity','booking'].includes(stop.kind)).map(fact=>researchFieldLabels[fact.field] || fact.field);
   const ticket = ['activity','booking'].includes(stop.kind) && plan.ticket_checks?.find(check =>
     check.day === day && check.place_id === stop.place_id && check.start_time === stop.start_time);
-  const ticketActions = ticket && !ticket.confirmed && !stalePlan(plan) && plan.mode === 'deepseek'
-    ? `<div class="actions">${button('已确认有票','confirm-ticket','secondary tiny',`data-ticket-index="${plan.ticket_checks.indexOf(ticket)}"`)}
+  const ticketActions = ticket && !ticket.confirmed && isReadyPlan(plan) && !stalePlan(plan) && plan.mode === 'deepseek'
+    ? `<div class="actions ticket-actions">${button('已确认有票','confirm-ticket','secondary tiny',`data-ticket-index="${plan.ticket_checks.indexOf(ticket)}"`)}
       ${button('该场次没票，调整行程','revise-ticket','secondary tiny',`data-ticket-index="${plan.ticket_checks.indexOf(ticket)}"`)}</div>`
     : '';
-  const ticketSources = ticket?.sources?.filter(source => /^https?:\/\//i.test(source.url))
-    .map(source => `<a href="${esc(source.url)}" target="_blank" rel="noopener noreferrer">${esc(source.title || '资料来源')}</a>`).join(' · ');
+  const ticketSources = ticketCheckLinks(ticket);
   return `<article class="stop"><div class="stop-time">${esc(stop.start_time)}<small>至 ${esc(stop.end_time)}</small></div>
     <div>${transferSummary(stop)}${tag(kind)}<h3>${esc(stopHeading(stop,place))}</h3>${route}
     ${openingPending ? '<p class="small"><strong>开放时间待确认</strong> · 出发前请核对当天开放时间</p>' : ''}
     ${pendingFacts.length ? `<p class="small"><strong>${pendingFacts.map(esc).join('、')}待确认</strong> · 出发前请核对</p>` : ''}
-    ${ticket ? `<p class="small"><strong>${ticket.confirmed ? '你已确认该场次有票' : '出发前确认该场次余票'}</strong>${ticketSources ? ' · '+ticketSources : ''}</p>${ticketActions}` : ''}
+    ${ticket ? `<div class="ticket-task"><p><strong>${ticket.confirmed ? '你已确认该场次有票' : ticket.required ? '此场次须先确认有票' : '出发前确认该场次余票'}</strong></p>
+      ${ticketSources ? `<p class="ticket-links">${ticketSources}</p>` : ''}
+      ${ticketActions}</div>` : ''}
     <p>安排建议：${esc(stop.reason)}</p><div class="stop-meta">${esc(place.address||'')} · ${esc(place.source||'来源待确认')}</div></div></article>`;
 }
 function queryRecords(items, places) {
@@ -675,11 +687,18 @@ function draftUncertainties(record) {
   const names=researchFieldLabels;
   return `<div class="small"><h4>待确认事项</h4><ul>${needs.map(need=>`<li>第 ${esc(need.day)} 天 · ${(need.fields || []).map(field=>esc(names[field] || field)).join('、')}<p>${esc(need.question)}</p></li>`).join('')}${assumptions.map(text=>`<li>${esc(text)}</li>`).join('')}</ul></div>`;
 }
+function assistSuggestions(plan) {
+  if (!plan.assist_suggestions?.length) return '';
+  const status = {adopted:'已采纳',declined:'已拒绝',not_applied:'未落实',not_selected:'未采纳',unused:'仅记录',final_observation:'交付前复查'};
+  return `<details><summary>查看体验与约束建议</summary><ul>${plan.assist_suggestions.map(item=>
+    `<li><strong>${item.role === 'experience' ? '体验' : '约束预检'} · ${esc(item.applied_to_final === false ? '最终未保留' : status[item.status] || '已记录')}</strong><p>${esc(item.change)}</p>${item.decision_reason ? `<p class="small">${esc(item.decision_reason)}</p>` : ''}</li>`
+  ).join('')}</ul></details>`;
+}
 function draftQueryPanel(plan) {
   const evidenceFirst = plan.planning_protocol === 'evidence_first';
   if (!evidenceFirst && plan.planning_protocol !== 'draft_first') return '';
   const flow = evidenceFirst ? '先核实骨架的路线和关键资料，再排具体时刻。' : '先保留安排，再按结构化清单查询和修订。';
-  return `<section class="card usage-panel"><h2>草稿与定向查询</h2><p class="muted small">${flow}只有通过完整检查的候选可以接受。</p>${plan.draft && !plan.review?.initial ? savedDraftDetails(plan.draft,plan.places,undefined,plan.route_table) : ''}${draftUncertainties(plan)}<details><summary>查看结构化查询记录</summary>${queryRecords(plan.query_log?.length?plan.query_log:plan.query_requests,plan.places)}</details></section>`;
+  return `<section class="card usage-panel"><h2>草稿与定向查询</h2><p class="muted small">${flow}只有通过完整检查的候选可以接受。</p>${plan.draft && !plan.review?.initial ? savedDraftDetails(plan.draft,plan.places,undefined,plan.route_table) : ''}${draftUncertainties(plan)}${assistSuggestions(plan)}<details><summary>查看结构化查询记录</summary>${queryRecords(plan.query_log?.length?plan.query_log:plan.query_requests,plan.places)}</details></section>`;
 }
 function planningRunsPanel() {
   if (!S.trip) return '';
@@ -724,7 +743,7 @@ function itinerarySummary(plan, requirements, issues) {
     plan.ticket_status?.availability === 'unverified'
       && (!plan.ticket_checks?.length || plan.ticket_checks.some(check=>!check.confirmed)) ? '实时余票待核实' : '',
   ].filter(Boolean);
-  return `<section class="card summary-card">
+  return `<section class="card summary-card itinerary-summary">
     <div class="section-title"><h2>行程摘要</h2>${tag(check, !isReadyPlan(plan))}</div>
     ${plan.revision_notes ? `<p><strong>本次修改要求</strong> ${esc(plan.revision_notes)}</p>` : ''}
     ${required || pending ? `<h3>必去景点</h3><ul>${required || pending}</ul>` : ''}
@@ -733,14 +752,81 @@ function itinerarySummary(plan, requirements, issues) {
     ${plan.pending_place_checks?.length ? `<h3>地点待确认</h3><ul>${plan.pending_place_checks.map(name=>`<li>${esc(name)} · 请核对正式名称和地址</li>`).join('')}</ul>` : ''}
     ${issues.length ? `<div class="notice danger">${issues.map(esc).join('<br>')}</div>` : ''}
     ${supplied.length ? `<h3>你补充的资料</h3><ul>${supplied.map(fact=>`<li>${esc(dateFor(fact.day,requirements))} · ${esc(places.get(fact.place_id) || fact.place_id)} · ${esc(researchFieldLabels[fact.field] || fact.field)}：${esc(fact.value)}${(fact.windows || []).map(window=>` ${esc(window.start_time)}–${esc(window.end_time)}`).join('、')}</li>`).join('')}</ul>` : ''}
-    ${pacingSummary(plan)}
     ${!isReadyPlan(plan) && plan.draft ? '<p class="muted small">草稿已保存，尚不可接受。你可以导出当前记录查看未完成草稿。</p>' : ''}
   </section>`;
 }
-function itinerary(){const p=shownPlan(),snapshot=planRequirements(p),d=p?(snapshot||{city:'历史',date:'原日期未保存',days:Math.max(1,...(p.itinerary?.stops||[]).map(s=>s.day||1)),party_size:'未记录'}):S.draft;const busy=S.busy?`<div class="busy-panel"><span class="spinner"></span>正在查询地点与路线、安排住宿和活动，请稍候…</div>`:'';const heading=`<div class="page-heading"><div><p class="eyebrow">DAY BY DAY / 一天一天，慢慢出发</p><h1>${esc(d.city)}，${daysLabel(d)}的旅行安排</h1><p class="muted">${esc(d.date)}出发 · ${d.party_size}人 · ${p?'依据需求 v'+p.requirements_revision:S.trip?'需求 v'+S.trip.requirements_revision:'尚未保存需求'}</p></div><div class="actions">${button('修改旅行偏好','preferences','secondary')}${button(p?'用 DeepSeek 重新规划':'用 DeepSeek 生成行程','generate')}</div></div>`;
-if(!p)return heading+planningRecords()+planningRunsPanel()+busy+`<div class="empty"><span class="empty-mark">↗</span><h2>一份属于你的行程，还差一步。</h2><p>${S.config.map_configured&&S.config.model_configured?'DeepSeek 将根据旅行偏好和高德查询结果生成候选，再由程序校验路线和时间。':'请在接入设置保存高德 Web 服务 Key 和 DeepSeek API Key。'}</p><div class="actions" style="justify-content:center">${button('查看旅行偏好','preferences','secondary')}${S.config.map_configured&&S.config.model_configured?'':button('去接入设置','settings')}</div></div>`;
-const day=Math.min(S.day,d.days),stops=isReadyPlan(p)?(p.itinerary?.stops?.filter(s=>(s.day||1)===day)||[]):[];const cost=p.costs||{};const isAccepted=S.trip?.accepted_plan?.id===p.id;const eligible=canAccept(p);const issues=[...(p.error?[p.error]:[]),...(p.issues||[]).map(i=>planningIssueText(i,p))];
-return heading+busy+(stalePlan(p)?'<div class="notice">旅行偏好已修改，下面保留的是原方案及原日期，不能作为新需求的结果接受。请重新规划。</div>':'')+`<div class="actions">${tag(p.data_mode)}${tag(stalePlan(p)?'旧方案 · 待重新规划':isAccepted?'已接受 v'+S.trip.accepted_version:isReadyPlan(p)?'候选 · 待确认':planningOutcomeLabel(p),!isReadyPlan(p))}${isReadyPlan(p) ? button('基于此方案修改','revise','secondary') : ''}${button('导出所示方案','export','tiny secondary')}</div>${itinerarySummary(p,d,issues)}${supplementPanel(p,d)}${p.timing_coverage && p.timing_coverage.explicit_count < p.timing_coverage.stop_count ? `<p class="notice">实际出发与休息分配已提供 ${esc(p.timing_coverage.explicit_count)} / ${esc(p.timing_coverage.stop_count)} 站；未提供的路段仅按站间空档检查，备注中的休息尚不能视为已核对。</p>` : ""}${preferenceDeviationPanel(p)}${reviewPanel(p)}${researchPanel(p)}${draftQueryPanel(p)}${usagePanel(p)}${planningRecords()}${planningRunsPanel()}<div class="day-tabs">${Array.from({length:d.days},(_,i)=>`<button class="${day===i+1?'active':''}" aria-pressed="${day===i+1}" data-day="${i+1}">DAY 0${i+1}<small>${dateFor(i+1,snapshot||{})}</small></button>`).join('')}</div><div class="itinerary-layout"><section><div class="timeline">${stops.length?stops.map((_,index)=>timelineStop(p,stops,day,index)).join(''):'<p class="muted">当前没有可接受安排，请查看上方处理说明。</p>'}</div><div class="card" style="margin-top:20px"><h3>本次查询与检查</h3><ol class="trace">${(p.trace||[]).filter(t=>t.detail).map(t=>`<li>${esc(t.detail)}</li>`).join('')}</ol></div></section><aside class="card summary-card"><h3>这趟旅行的预留</h3><p class="muted small">全体${d.party_size}人 · ${daysLabel(d)}</p>${[['住宿预算预留',cost.accommodation],['餐饮预算预留',cost.food],['门票实际费用',cost.tickets],['市内交通费用',cost.transport],['住宿＋餐饮预留',cost.subtotal],['整趟期望金额',cost.budget]].map(([a,b])=>`<div class="cost-row"><span>${a}</span><strong>${money(b)}</strong></div>`).join('')}<p class="muted small">${esc(cost.scope||'费用未核实')}</p><div class="divider"></div><h3>住宿方案</h3><p class="small">${esc(p.hotel?.name||'当日往返 / 尚未确定')}</p>${button('查看住宿详情','hotels','secondary tiny')}<div class="divider"></div><h3>出发前再确认</h3><ul>${(p.warnings||[]).map(t=>`<li>${esc(t)}</li>`).join('')}</ul>${!isAccepted?button('接受当前候选行程','accept','',!eligible?'disabled':''):tag('当前已接受方案已保存')}<p class="muted small">接受只保存本应用内的版本，不代表完成酒店或门票预订。</p></aside></div>`;}
+function itinerary() {
+  const plan = shownPlan();
+  const snapshot = planRequirements(plan);
+  const requirements = plan ? (snapshot || {
+    city:'历史', date:'原日期未保存', days:Math.max(1,...(plan.itinerary?.stops || []).map(stop=>stop.day || 1)),
+    party_size:'未记录',
+  }) : S.draft;
+  const activity = S.busy ? `<div class="busy-panel" role="status"><span class="spinner" aria-hidden="true"></span>${esc(S.busyMessage || '正在查询地点与路线、安排住宿和活动，请稍候…')}</div>` : '';
+  const version = plan ? '依据需求 v'+plan.requirements_revision
+    : S.trip ? '需求 v'+S.trip.requirements_revision : '尚未保存需求';
+  const heading = `<div class="page-heading"><div><h1>${esc(requirements.city)}，${daysLabel(requirements)}的旅行安排</h1>
+    <p class="muted">${esc(requirements.date)}出发 · ${esc(requirements.party_size)}人 · ${esc(version)}</p></div>
+    <div class="actions">${button('修改旅行偏好','preferences','secondary')}${button(plan?'用 DeepSeek 重新规划':'用 DeepSeek 生成行程','generate',plan?'secondary':'')}</div></div>`;
+  if (!plan) {
+    const connected = S.config.map_configured && S.config.model_configured;
+    return heading+activity+`<div class="empty"><h2>待生成行程</h2>
+      <p>${connected?'DeepSeek 将结合旅行偏好和高德数据生成方案。':'请在接入设置保存高德 Web 服务 Key 和 DeepSeek API Key。'}</p>
+      ${connected?'':button('去接入设置','settings')}</div>`+planningRecords()+planningRunsPanel();
+  }
+
+  const ready = isReadyPlan(plan), stale = stalePlan(plan);
+  const accepted = S.trip?.accepted_plan?.id === plan.id;
+  const day = Math.min(S.day,requirements.days);
+  const draft = plan.outcome === 'needs_information' && plan.draft?.stops?.some(stop=>stop.start_time && stop.end_time);
+  const displayStops = ready ? plan.itinerary?.stops : draft ? plan.draft.stops : [];
+  const stops = (displayStops || []).filter(stop=>(stop.day || 1)===day);
+  const issues = [...(plan.error ? [plan.error] : []), ...(plan.issues || []).map(issue=>planningIssueText(issue,plan))];
+  const timing = plan.timing_coverage;
+  const review = reviewPanel(plan);
+  const cost = plan.costs || {};
+  const costRows = [['住宿预算预留',cost.accommodation],['餐饮预算预留',cost.food],
+    ['门票实际费用',cost.tickets],['市内交通费用',cost.transport],
+    ['住宿＋餐饮预留',cost.subtotal],['整趟期望金额',cost.budget]];
+  const trace = (plan.trace || []).filter(entry=>entry.detail);
+  const daily = `<section class="daily-plan" aria-labelledby="daily-plan-heading">
+    <h2 id="daily-plan-heading">${draft ? '每日草稿 · 待补资料' : '每日安排'}</h2>
+    ${draft ? '<p class="muted small">以下时段为暂定安排，补资料后可能调整。</p>' : ''}
+    <div class="day-tabs" role="group" aria-label="选择旅行日期">${Array.from({length:requirements.days},(_,i)=>`
+      <button id="itinerary-day-${i+1}" class="${day===i+1?'active':''}" aria-pressed="${day===i+1}" data-day="${i+1}">第 ${i+1} 天<small>${dateFor(i+1,snapshot || {})}</small></button>`).join('')}</div>
+    <div class="itinerary-layout">
+      <div class="timeline">${stops.length ? stops.map((_,index)=>timelineStop(plan,stops,day,index)).join('')
+        : `<p class="muted">${ready ? '当天暂无站点。' : '当前没有可接受安排，请查看上方处理说明。'}</p>`}</div>
+      <aside class="card summary-card"><h3>这趟旅行的预留</h3>
+        <p class="muted small">全体${esc(requirements.party_size)}人 · ${daysLabel(requirements)}</p>
+        ${costRows.map(([label,value])=>`<div class="cost-row"><span>${label}</span><strong>${money(value)}</strong></div>`).join('')}
+        <p class="muted small">${esc(cost.scope || '费用未核实')}</p>
+        <div class="divider"></div><h3>住宿方案</h3><p class="small">${esc(plan.hotel?.name || '当日往返 / 尚未确定')}</p>
+        ${button('查看住宿详情','hotels','secondary tiny')}
+        ${plan.warnings?.length ? `<div class="divider"></div><h3>出发前再确认</h3><ul>${plan.warnings.map(warning=>`<li>${esc(warning)}</li>`).join('')}</ul>` : ''}
+      </aside>
+    </div></section>`;
+
+  return heading+activity+
+    (stale ? '<div class="notice">旅行偏好已修改，下面保留的是原方案及原日期，不能作为新需求的结果接受。请重新规划。</div>' : '')+
+    `<div class="actions">${tag(plan.data_mode)}
+      ${stale ? tag('旧方案 · 待重新规划',true) : accepted ? tag('已接受 v'+S.trip.accepted_version) : ''}
+      ${accepted ? '' : button('接受当前候选行程','accept','',canAccept(plan)?'':'disabled')}
+      ${ready ? button('基于此方案修改','revise','secondary') : ''}
+      ${button('导出所示方案','export','tiny secondary')}</div>
+    ${itinerarySummary(plan,requirements,issues)}
+    ${supplementPanel(plan,requirements)}
+    ${ready ? '' : review}
+    ${daily}
+    <details class="card itinerary-diagnostics"><summary>规划依据与检查记录</summary>
+      ${timing && timing.explicit_count < timing.stop_count
+        ? `<p class="notice">实际出发与休息分配已提供 ${esc(timing.explicit_count)} / ${esc(timing.stop_count)} 站。其余路段按站间空档检查，备注中的休息尚不能视为已核对。</p>` : ''}
+      ${pacingSummary(plan)}${preferenceDeviationPanel(plan)}${ready ? review : ''}
+      ${researchPanel(plan)}${draftQueryPanel(plan)}${usagePanel(plan)}
+      ${trace.length ? `<h3>本次查询与检查</h3><ol class="trace">${trace.map(entry=>`<li>${esc(entry.detail)}</li>`).join('')}</ol>` : ''}
+    </details>
+    ${planningRecords()}${planningRunsPanel()}`;
+}
 function settings(){const c=S.config;return `<div class="page-heading"><div><p class="eyebrow">CONNECTED, WITH CLEAR BOUNDARIES</p><h1>接入真实信息，开始真实规划。</h1><p class="muted">在本机工作台填写 Key，即可开始联调。</p></div>${button('刷新配置状态','refresh','secondary')}</div><div class="settings-grid"><section class="card"><h2>配置 API Key</h2>
 <form id="provider-keys" method="post" autocomplete="off">
   <label class="field">高德 Web 服务 Key<input id="amap-key" type="password" maxlength="512" autocomplete="off"></label>
@@ -833,9 +919,10 @@ async function save() {
     : await api('/trips', 'POST', S.draft);
   rememberTrip(S.trip);
 }
-async function busy(action) {
+async function busy(action, message = '') {
   if (S.busy) return;
   S.busy = true;
+  S.busyMessage = message;
   S.error = null;
   render();
   try { await action(); }
@@ -846,7 +933,7 @@ async function busy(action) {
       try { S.trip = await api('/trips/' + S.trip.id); rememberTrip(S.trip); } catch {}
     }
     toast(error.message);
-  } finally { S.busy = false; render(); }
+  } finally { S.busy = false; S.busyMessage = ''; render(); }
 }
 async function generate(revisionRequest = {}) {
   const recordTicket = isReadyPlan(shownPlan()) && revisionRequest.supplied_facts?.length === 1
@@ -868,14 +955,15 @@ async function generate(revisionRequest = {}) {
     S.revisionText = '';
     S.candidate = {...candidate, requirements:candidate.requirements || input};
     S.planHistory = [S.candidate, ...S.planHistory.filter(p => p.id !== candidate.id)].slice(0,20);
-    S.day = 1;
+    if (!recordTicket) S.day = 1;
     S.hotels = S.candidate.hotel_options || [];
     S.hotelContext = hotelQueryContext(input);
     S.recommended = S.candidate.hotel;
-    if (revisionRequest.source_plan_id) go('itinerary');
-    toast(isReadyPlan(S.candidate) ? '行程已生成，请查看每日安排与待确认事项。'
+    if (revisionRequest.source_plan_id && S.page !== 'itinerary') go('itinerary');
+    toast(recordTicket ? '该场次的票务确认已保存。'
+      : isReadyPlan(S.candidate) ? '行程已生成，请查看每日安排与待确认事项。'
       : S.candidate.error || planningOutcomeMessage(S.candidate) || '发现未解决的约束，请查看处理说明。');
-  });
+  }, recordTicket ? '正在保存票务确认…' : '');
 }
 const actions = {
   overview:() => go('overview'), preferences:() => go('preferences'),
@@ -984,6 +1072,7 @@ const actions = {
     localStorage.removeItem(tripStorageKey()); go('preferences');
   }),
   generate:() => generate(),
+  'adjust-visit-times':() => { S.step = 3; go('preferences'); },
   'confirm-ticket':(control) => {
     const plan = shownPlan(), check = plan?.ticket_checks?.[control.dataset.ticketIndex];
     if (!check || check.confirmed || stalePlan(plan)) return;
@@ -1120,7 +1209,12 @@ document.addEventListener('click', event => {
   } else if (el.dataset.step) {
     if (visibleFieldsValid()) { S.step = Number(el.dataset.step); render(); }
   } else if (el.dataset.day) {
-    S.day = Number(el.dataset.day); render();
+    const scrollLeft = el.parentElement?.scrollLeft;
+    S.day = Number(el.dataset.day);
+    render();
+    const selected = $('itinerary-day-'+S.day);
+    if (selected?.parentElement) selected.parentElement.scrollLeft = scrollLeft ?? 0;
+    selected?.focus?.({preventScroll:true});
   } else if (actions[el.dataset.action]) actions[el.dataset.action](el);
 });
 document.addEventListener('submit', event => {
