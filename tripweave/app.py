@@ -12,6 +12,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from openai import OpenAIError
 from pydantic import BaseModel, Field, SecretStr, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
@@ -36,7 +37,7 @@ from .planning_continuation import (
     UserTicketConfirmation,
     user_fact_entries,
 )
-from .real_planner import map_configured, prepare, run_plan
+from .real_planner import explain_itinerary, map_configured, prepare, run_plan
 from .settings import Settings
 from .storage import Store, StoreError
 
@@ -489,6 +490,7 @@ def create_app(database: str | None = None, *, require_accounts: bool | None = N
         expected_requirements_revision: int | None = Field(default=None, ge=1)
         supplied_facts: list[UserFact] = Field(default_factory=list, max_length=25)
         resume_sources: bool = False
+        revision_transport_limit: int | None = Field(default=None, ge=0, le=1440)
 
     @app.post("/api/trips/{trip_id}/plan")
     async def generate(trip_id: str, payload: PlanRequest):
@@ -502,6 +504,13 @@ def create_app(database: str | None = None, *, require_accounts: bool | None = N
         req = Requirements.model_validate(trip["requirements"])
         revision = payload.revision_notes.strip()
         continuation = None
+        revision_transport_limit = payload.revision_transport_limit
+        if revision_transport_limit is not None and (
+            not payload.source_plan_id or payload.supplied_facts or payload.resume_sources
+        ):
+            raise HTTPException(422, "本次交通上限须和原方案一起提交修改")
+        if revision_transport_limit is not None and not revision:
+            revision = f"请将每天交通限制在{revision_transport_limit}分钟以内。"
         if payload.supplied_facts or payload.resume_sources:
             if not payload.source_plan_id or expected is None or revision:
                 raise HTTPException(422, "补充资料时须指定草稿和当前需求版本")
@@ -560,17 +569,30 @@ def create_app(database: str | None = None, *, require_accounts: bool | None = N
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
             revision = source.get("revision_notes", "")
+            revision_transport_limit = source.get("revision_transport_limit")
             previous = {"revision_request": revision, "places": []} if revision else None
         elif payload.source_plan_id:
             source = await run_in_threadpool(store.get_candidate, trip_id, payload.source_plan_id)
-            if source["status"] != "ready" or not revision:
-                raise HTTPException(422, "请选择已通过检查的原方案并填写修改要求")
+            itinerary = (
+                source.get("itinerary")
+                if source["status"] == "ready"
+                else source.get("draft")
+                if source.get("outcome") == "needs_user_decision" and source.get("user_decision")
+                else None
+            )
+            if not itinerary or not revision:
+                raise HTTPException(422, "请选择可修改的原方案或待取舍草稿，并填写修改要求")
             prior_requirements = source.get("requirements") or {}
             if prior_requirements.get("city") != trip["requirements"]["city"]:
                 raise HTTPException(422, "原方案和当前目的地不同，请重新生成行程")
-            prior_ids = {stop["place_id"] for stop in source["itinerary"]["stops"]}
+            if (
+                "revision_transport_limit" not in payload.model_fields_set
+                and source["requirements_revision"] == trip["requirements_revision"]
+            ):
+                revision_transport_limit = source.get("revision_transport_limit")
+            prior_ids = {stop["place_id"] for stop in itinerary["stops"]}
             previous = {
-                "itinerary": source["itinerary"],
+                "itinerary": itinerary,
                 "places": [p for p in source.get("places", []) if p["id"] in prior_ids],
                 "revision_request": revision,
                 "user_facts": [
@@ -593,6 +615,15 @@ def create_app(database: str | None = None, *, require_accounts: bool | None = N
             }
         elif revision:
             raise HTTPException(422, "请指定要修改的原方案")
+        if revision_transport_limit is not None:
+            req = req.model_copy(
+                update={
+                    "max_transport_minutes": revision_transport_limit,
+                    "strict_preferences": list(
+                        dict.fromkeys([*req.strict_preferences, "max_transport_minutes"])
+                    ),
+                }
+            )
         settings = provider_settings()
         if not map_configured(settings):
             raise HTTPException(
@@ -618,11 +649,16 @@ def create_app(database: str | None = None, *, require_accounts: bool | None = N
         candidate = {
             "source_plan_id": payload.source_plan_id,
             "revision_notes": revision,
+            **(
+                {"revision_transport_limit": revision_transport_limit}
+                if revision_transport_limit is not None
+                else {}
+            ),
             "id": uuid4().hex,
             "trip_id": trip_id,
             "requirements_revision": trip["requirements_revision"],
             "base_version": trip["accepted_version"],
-            "requirements": trip["requirements"],
+            "requirements": req.model_dump(mode="json"),
             "research_evidence": evidence,
             "mode": payload.mode,
             "created_at": datetime.now(UTC).isoformat(),
@@ -647,9 +683,36 @@ def create_app(database: str | None = None, *, require_accounts: bool | None = N
             raise
         return candidate
 
+    class ItineraryQuestion(BaseModel):
+        question: str = Field(max_length=1000)
+
+    @app.post("/api/trips/{trip_id}/candidates/{candidate_id}/explain")
+    async def explain(trip_id: str, candidate_id: str, payload: ItineraryQuestion):
+        question = payload.question.strip()
+        if not question:
+            raise HTTPException(422, "请输入要解释的问题")
+        candidate = await run_in_threadpool(store.get_candidate, trip_id, candidate_id)
+        if candidate["status"] != "ready" or not candidate.get("itinerary"):
+            raise HTTPException(422, "请先选择一份可用行程")
+        settings = provider_settings()
+        if not settings.configured:
+            raise HTTPException(422, "尚未配置 DeepSeek API Key")
+        try:
+            answer = await explain_itinerary(candidate, question, settings)
+        except OpenAIError, TimeoutError:
+            raise HTTPException(502, "未能生成行程解释，请稍后重试") from None
+        if not answer:
+            raise HTTPException(502, "模型没有返回行程解释，请稍后重试")
+        return {"answer": answer}
+
+    class AcceptRequest(BaseModel):
+        confirm_exceptions: bool = False
+
     @app.post("/api/trips/{trip_id}/candidates/{candidate_id}/accept")
-    def accept(trip_id: str, candidate_id: str):
-        return store.accept_candidate(trip_id, candidate_id)
+    def accept(trip_id: str, candidate_id: str, payload: AcceptRequest | None = None):
+        return store.accept_candidate(
+            trip_id, candidate_id, confirm_exceptions=bool(payload and payload.confirm_exceptions)
+        )
 
     @app.get("/")
     def index():

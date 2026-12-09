@@ -18,15 +18,76 @@ from tripweave.real_planner import run_plan
 from tripweave.settings import Settings
 
 
-def task(role="experience", effort="low", focus="weather"):
+def task(role="experience", effort=None, focus="weather"):
     return {
         "role": role,
         "focus": focus,
         "days": [1],
         "place_ids": ["p0"],
         "question": "核对第一天轻松程度与天气备选",
-        "effort": effort,
+        **({"effort": effort} if effort is not None else {}),
     }
+
+
+@pytest.mark.parametrize("case", ["exception", "physical_conflict", "user_decision"])
+async def test_pacing_exceptions_and_user_decisions_in_assisted_graph(case):
+    draft = itinerary()
+    if case == "physical_conflict":
+        draft["stops"][0]["transfer"] = {
+            "departure_time": "09:58",
+            "arrival_time": "10:00",
+        }
+    planner_calls = []
+
+    def provider(request):
+        if request.url.host != "api.deepseek.com":
+            return map_response(request)
+        body = json.loads(request.content)
+        if "constraint_advice" in tool_names(body):
+            return reply("constraint_advice", {"reason": "无额外意见", "suggestion": None})
+        for stage in ("initial_precheck", "final_precheck"):
+            if stage in tool_names(body):
+                return reply(stage, {"reason": "已核对", "suggestions": []})
+        prompt = json.loads(body["messages"][-1]["content"])
+        planner_calls.append(prompt)
+        output = phase_packet(prompt, draft)
+        if case != "user_decision":
+            output["pacing_exception_proposals"] = [
+                {"day": 1, "limit_field": "max_transport_minutes", "reason": "保留用户选择的站点"}
+            ]
+        elif any(issue["code"] == "max_transport_minutes" for issue in prompt["validation_issues"]):
+            output["user_decision_request"] = {
+                "day": 1,
+                "issue_code": "max_transport_minutes",
+                "question": "是否允许第1天增加交通时间？",
+                "options": ["保留原站点并提高交通限额", "保留上限并改选附近景点"],
+            }
+        return reply("draft_proposal", output)
+
+    result = await run_plan(
+        requirements(max_transport_minutes=3, strict_preferences=["max_transport_minutes"]),
+        "deepseek",
+        configured().model_copy(update={"assisted_planning": True, "evidence_first": False}),
+        transport=httpx2.MockTransport(provider),
+    )
+    if case == "exception":
+        assert result["outcome"] == "ready", result["issues"]
+        assert result["issues"] == []
+        [exception] = result["constraint_exceptions"]
+        assert (exception["actual"], exception["limit"], exception["excess"]) == (5, 3, 2)
+        assert exception["reason"] == "保留用户选择的站点"
+    elif case == "physical_conflict":
+        assert result["status"] == "conflict" and result["itinerary"] is None
+        assert result["constraint_exceptions"] == []
+        assert any(issue["code"] == "transfer_duration" for issue in result["issues"])
+    else:
+        assert result["outcome"] == "needs_user_decision"
+        assert result["draft"]["stops"] and result["itinerary"] is None
+        assert result["user_decision"]["issue_code"] == "max_transport_minutes"
+        assert any(
+            issue["code"] == "max_transport_minutes"
+            for issue in planner_calls[-1]["validation_issues"]
+        )
 
 
 @pytest.mark.parametrize("decision", ["adopt", "decline"])
@@ -72,7 +133,7 @@ async def test_advisors_overlap_route_queries_and_planner_decides_once(decision,
                 },
             )
         if "experience_advice" in names:
-            assert body["reasoning_effort"] == "low" and body["model"] == "deepseek-flash"
+            assert body["reasoning_effort"] == "high" and body["model"] == "deepseek-flash"
             await asyncio.wait_for(route_window.wait(), 1)
             tool_reply = next((m for m in body["messages"] if m["role"] == "tool"), None)
             if tool_reply is None:
@@ -326,11 +387,33 @@ def test_declined_suggestion_reopens_only_when_relevant_facts_change():
         "evidence": evidence,
     }
     executor = SimpleNamespace(_known=lambda pid: pid in {"p0", "indoor"})
+    for current, refs, reason in (
+        (evidence, ["typo"], "unknown_evidence_ref"),
+        ({}, ["requirements"], "evidence_not_in_current_snapshot"),
+        ({"requirements": {"days": 3}}, ["requirements"], "evidence_changed"),
+    ):
+        submitted = advice.model_copy(update={"evidence_refs": refs})
+        assert (
+            session.validate(
+                submitted,
+                request,
+                snapshot,
+                {**context, "evidence": current},
+                executor,
+                evidence,
+                "v1",
+            )
+            is None
+        )
+        assert session.trace[-1]["event"] == "assist_rejected"
+        assert session.trace[-1]["reason"] == reason
+    assert not session.history
     first = session.validate(advice, request, snapshot, context, executor, evidence, "v1")
     assert first is not None
     first["status"] = "declined"
     context["facts"].append({"day": 2, "place_id": "p1", "field": "opening_hours"})
     assert session.validate(advice, request, snapshot, context, executor, evidence, "v2") is None
+    assert session.trace[-1]["reason"] == "duplicate_suggestion"
     context["weather"]["days"][0]["dayweather"] = "大雨"
     new = session.validate(advice, request, snapshot, context, executor, evidence, "v3")
     assert new["suggestion_id"] == first["suggestion_id"]

@@ -1,5 +1,7 @@
 """API acceptance tests; HTTP transport is simulated, planner and DB are real code."""
 
+import json
+
 import httpx2
 import pytest
 from fastapi.testclient import TestClient
@@ -9,7 +11,7 @@ from test_real_planner import handler
 import tripweave.app as application
 import tripweave.attraction_picker as picker
 from tripweave.domain import Requirements
-from tripweave.real_planner import run_plan
+from tripweave.real_planner import explain_itinerary, run_plan
 
 
 def test_attraction_draft_survives_restart_and_is_bound_to_trip_revision(tmp_path, monkeypatch):
@@ -396,6 +398,87 @@ def test_full_api_versions_restore_and_pages(tmp_path, monkeypatch):
         client.post("/api/trips", json=req, headers={"origin": "https://other.test"}).status_code
         == 403
     )
+
+
+def test_explanation_and_explicit_transport_revision_are_separate(tmp_path, monkeypatch):
+    monkeypatch.setenv("AMAP_API_KEY", "fixture-key")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture-key")
+    revisions = []
+    questions = []
+
+    async def planner(req, *, previous_plan, **_):
+        revisions.append((req, previous_plan))
+        return {
+            "status": "ready",
+            "outcome": "ready",
+            "itinerary": {"stops": [{"place_id": "museum"}]},
+            "places": [{"id": "museum", "name": "博物馆"}],
+            "route_table": [{"day": 1, "duration_minutes": 95}],
+            "constraint_exceptions": [
+                {"day": 1, "code": "max_transport_minutes", "actual": 95, "limit": 90}
+            ]
+            if req.max_transport_minutes == 90
+            else [],
+        }
+
+    def provider(request):
+        body = json.loads(request.content)
+        assert "tools" not in body
+        context = json.loads(body["messages"][-1]["content"])
+        assert context["route_table"] == [{"day": 1, "duration_minutes": 95}]
+        assert context["places"] == {"museum": "博物馆"}
+        questions.append(context["question"])
+        return httpx2.Response(
+            200, json={"choices": [{"message": {"content": "地图记录为95分钟。"}}]}
+        )
+
+    async def explain(candidate, question, settings):
+        return await explain_itinerary(
+            candidate, question, settings, httpx2.MockTransport(provider)
+        )
+
+    monkeypatch.setattr(application, "run_plan", planner)
+    monkeypatch.setattr(application, "explain_itinerary", explain)
+    database = str(tmp_path / "explain.db")
+    with TestClient(application.create_app(database)) as client:
+        trip = client.post("/api/trips", json={"date": "2026-12-09"}).json()
+        base = f"/api/trips/{trip['id']}"
+        original = client.post(f"{base}/plan", json={}).json()
+        history = client.get(f"{base}/history").json()
+        endpoint = f"{base}/candidates/{original['id']}/explain"
+        assert client.post(endpoint, json={"question": "交通太多了"}).json() == {
+            "answer": "地图记录为95分钟。"
+        }
+        assert client.post(endpoint, json={"question": "请缩短交通"}).status_code == 200
+        assert questions == ["交通太多了", "请缩短交通"]
+        assert client.get(f"{base}/history").json() == history
+        assert client.get(base).json() == trip
+        assert len(revisions) == 1
+
+        revised = client.post(
+            f"{base}/plan",
+            json={"source_plan_id": original["id"], "revision_transport_limit": 90},
+        ).json()
+        req, previous = revisions[-1]
+        assert req.max_transport_minutes == revised["requirements"]["max_transport_minutes"] == 90
+        assert "max_transport_minutes" in req.strict_preferences
+        assert previous["itinerary"] == original["itinerary"]
+        accept = f"{base}/candidates/{revised['id']}/accept"
+        assert client.post(accept).status_code == 409
+        saved = client.post(accept, json={"confirm_exceptions": True}).json()
+        assert saved["accepted_plan"]["constraint_exceptions"] == revised["constraint_exceptions"]
+        assert saved["requirements"] == trip["requirements"]
+        cleared = client.post(
+            f"{base}/plan",
+            json={
+                "source_plan_id": revised["id"],
+                "revision_notes": "允许保留原来的交通安排",
+                "revision_transport_limit": None,
+            },
+        ).json()
+        assert "revision_transport_limit" not in cleared
+        assert revisions[-1][0].max_transport_minutes is None
+        assert cleared["constraint_exceptions"] == []
 
 
 def test_custom_trip_requirements():

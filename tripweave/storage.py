@@ -797,7 +797,9 @@ class Store:
             raise StoreError(404, "方案不存在")
         return json.loads(body)
 
-    def accept_candidate(self, trip_id: str, candidate_id: str) -> dict:
+    def accept_candidate(
+        self, trip_id: str, candidate_id: str, *, confirm_exceptions: bool = False
+    ) -> dict:
         try:
             with self._transaction() as connection:
                 old_body, trip = self._read(connection, trip_id)
@@ -824,6 +826,8 @@ class Store:
                     or candidate["base_version"] != trip["accepted_version"]
                 ):
                     raise StoreError(409, "候选依据的需求或行程已过时，请重新生成")
+                if candidate.get("constraint_exceptions") and not confirm_exceptions:
+                    raise StoreError(409, "请先确认接受本次行程的上限例外")
                 trip["accepted_plan"] = candidate
                 trip["accepted_version"] += 1
                 trip["updated_at"] = now()

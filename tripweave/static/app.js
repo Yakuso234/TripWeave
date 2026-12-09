@@ -85,12 +85,15 @@ function hasReviewDisagreement(plan) {
 }
 function planningOutcomeLabel(plan) {
   if (hasReviewDisagreement(plan)) return '规划分歧 · 待你协调';
+  if (plan.outcome === 'needs_user_decision' && plan.user_decision) return '等待你的取舍';
+  if (isReadyPlan(plan) && plan.constraint_exceptions?.length) return '可用候选 · 有上限例外';
   if (plan.status === 'ready' && (!plan.outcome || plan.outcome === 'ready') && plan.review && plan.review.status !== 'approved') return '校验协商未完成';
   return ({ready:'可用候选',needs_information:'资料待补充',needs_user_decision:'需要调整要求',
     incomplete:'本次未完成',service_error:'接口异常'})[plan.outcome]
     || (plan.status === 'ready' ? '检查通过' : plan.error ? '规划失败' : '存在冲突');
 }
 function planningOutcomeMessage(plan) {
+  if (plan.outcome === 'needs_user_decision' && plan.user_decision) return '';
   if (hasReviewDisagreement(plan)) return '规划 Agent 与校验 Agent 仍有不同意见，请查看具体分歧和双方理由。这不代表你的需求无法满足。';
   if (plan.status === 'ready' && (!plan.outcome || plan.outcome === 'ready') && plan.review && plan.review.status !== 'approved') return '这份记录尚未完成校验协商，暂不可接受。';
   return ({ready:'已通过当前已知路线与约束检查，请核对待确认事项。',
@@ -725,6 +728,18 @@ function pacingSummary(plan) {
     <div><dt>地图交通</dt><dd>${cell(row.transport_minutes,row.limits.max_transport_minutes,'分钟','max_transport_minutes',row)}</dd></div>
     </dl><small class="muted">出发至结束窗口 ${esc(row.available_minutes)} 分钟；交通缓冲另留。</small></section>`).join('')}</div>`;
 }
+function exceptionPanel(exceptions, accepted) {
+  if (!exceptions?.length) return '';
+  return `<div class="notice"><strong>${accepted ? '本次已接受的上限例外' : '本次行程需接受的上限例外'}</strong>
+    <ul>${exceptions.map(item => `<li>${esc(item.message)}<br>${esc(item.reason)}</li>`).join('')}</ul>
+  </div>`;
+}
+function decisionPanel(decision) {
+  if (!decision) return '';
+  return `<div class="notice"><strong>请确认你的取舍</strong><p>${esc(decision.question)}</p>
+    <ul>${(decision.options || []).map(option=>`<li>${esc(option)}</li>`).join('')}</ul>
+    <p class="small">如果要改固定预约或必去时窗，先更新旅行偏好，再从草稿继续。</p></div>`;
+}
 function itinerarySummary(plan, requirements, issues) {
   const stops = isReadyPlan(plan) ? plan.itinerary?.stops || [] : [];
   const places = new Map((plan.places || []).map(place => [place.id, place.name]));
@@ -751,6 +766,8 @@ function itinerarySummary(plan, requirements, issues) {
     ${ticketChecks.length ? `<p class="notice"><strong>票务核实状态</strong> ${ticketChecks.join(' · ')}</p>` : ''}
     ${plan.pending_place_checks?.length ? `<h3>地点待确认</h3><ul>${plan.pending_place_checks.map(name=>`<li>${esc(name)} · 请核对正式名称和地址</li>`).join('')}</ul>` : ''}
     ${issues.length ? `<div class="notice danger">${issues.map(esc).join('<br>')}</div>` : ''}
+    ${exceptionPanel(plan.constraint_exceptions, S.trip?.accepted_plan?.id === plan.id)}
+    ${decisionPanel(plan.user_decision)}
     ${supplied.length ? `<h3>你补充的资料</h3><ul>${supplied.map(fact=>`<li>${esc(dateFor(fact.day,requirements))} · ${esc(places.get(fact.place_id) || fact.place_id)} · ${esc(researchFieldLabels[fact.field] || fact.field)}：${esc(fact.value)}${(fact.windows || []).map(window=>` ${esc(window.start_time)}–${esc(window.end_time)}`).join('、')}</li>`).join('')}</ul>` : ''}
     ${!isReadyPlan(plan) && plan.draft ? '<p class="muted small">草稿已保存，尚不可接受。你可以导出当前记录查看未完成草稿。</p>' : ''}
   </section>`;
@@ -778,7 +795,9 @@ function itinerary() {
   const ready = isReadyPlan(plan), stale = stalePlan(plan);
   const accepted = S.trip?.accepted_plan?.id === plan.id;
   const day = Math.min(S.day,requirements.days);
-  const draft = plan.outcome === 'needs_information' && plan.draft?.stops?.some(stop=>stop.start_time && stop.end_time);
+  const waitsForInformation = plan.outcome === 'needs_information';
+  const draft = !ready && (waitsForInformation || canRevise(plan))
+    && plan.draft?.stops?.some(stop=>stop.start_time && stop.end_time);
   const displayStops = ready ? plan.itinerary?.stops : draft ? plan.draft.stops : [];
   const stops = (displayStops || []).filter(stop=>(stop.day || 1)===day);
   const issues = [...(plan.error ? [plan.error] : []), ...(plan.issues || []).map(issue=>planningIssueText(issue,plan))];
@@ -790,10 +809,11 @@ function itinerary() {
     ['住宿＋餐饮预留',cost.subtotal],['整趟期望金额',cost.budget]];
   const trace = (plan.trace || []).filter(entry=>entry.detail);
   const daily = `<section class="daily-plan" aria-labelledby="daily-plan-heading">
-    <h2 id="daily-plan-heading">${draft ? '每日草稿 · 待补资料' : '每日安排'}</h2>
-    ${draft ? '<p class="muted small">以下时段为暂定安排，补资料后可能调整。</p>' : ''}
+    <h2 id="daily-plan-heading">${draft ? waitsForInformation ? '每日草稿 · 待补资料' : '每日草稿 · 待取舍' : '每日安排'}</h2>
+    ${draft ? `<p class="muted small">以下时段为暂定安排${waitsForInformation ? '，补资料后可能调整' : ''}。</p>` : ''}
     <div class="day-tabs" role="group" aria-label="选择旅行日期">${Array.from({length:requirements.days},(_,i)=>`
       <button id="itinerary-day-${i+1}" class="${day===i+1?'active':''}" aria-pressed="${day===i+1}" data-day="${i+1}">第 ${i+1} 天<small>${dateFor(i+1,snapshot || {})}</small></button>`).join('')}</div>
+    ${exceptionPanel(plan.constraint_exceptions?.filter(item=>item.day===day), accepted)}
     <div class="itinerary-layout">
       <div class="timeline">${stops.length ? stops.map((_,index)=>timelineStop(plan,stops,day,index)).join('')
         : `<p class="muted">${ready ? '当天暂无站点。' : '当前没有可接受安排，请查看上方处理说明。'}</p>`}</div>
@@ -811,8 +831,10 @@ function itinerary() {
     (stale ? '<div class="notice">旅行偏好已修改，下面保留的是原方案及原日期，不能作为新需求的结果接受。请重新规划。</div>' : '')+
     `<div class="actions">${tag(plan.data_mode)}
       ${stale ? tag('旧方案 · 待重新规划',true) : accepted ? tag('已接受 v'+S.trip.accepted_version) : ''}
-      ${accepted ? '' : button('接受当前候选行程','accept','',canAccept(plan)?'':'disabled')}
-      ${ready ? button('基于此方案修改','revise','secondary') : ''}
+      ${accepted ? '' : button(plan.constraint_exceptions?.length ? '接受行程及本次例外' : '接受当前候选行程','accept','',canAccept(plan)?'':'disabled')}
+      ${ready ? button('解释这份行程','explain','secondary') : ''}
+      ${ready ? button('基于此方案修改','revise','secondary')
+        : canRevise(plan) ? button('基于草稿提交取舍','revise','secondary') : ''}
       ${button('导出所示方案','export','tiny secondary')}</div>
     ${itinerarySummary(plan,requirements,issues)}
     ${supplementPanel(plan,requirements)}
@@ -834,22 +856,44 @@ function settings(){const c=S.config;return `<div class="page-heading"><div><p c
   <p class="muted small">可以只填一个，空白项保留。网页填写的 Key 在服务重启后需要重新输入。</p>
   <button class="btn" type="submit">保存 API Key</button>
 </form><div class="actions">${button('回到行程工作台 →','itinerary')}${button('查看旅行偏好','preferences','secondary')}</div></section><section class="card"><h2>两项服务，各司其职</h2><div class="status-card"><div><strong><i class="status-dot ${c.map_configured?'ok':''}"></i>高德 Web 服务</strong><p class="muted small">真实地点、酒店位置与路段耗时</p></div>${tag(c.map_configured?'已配置':'待配置',!c.map_configured)}</div><div class="status-card"><div><strong><i class="status-dot ${c.model_configured?'ok':''}"></i>DeepSeek</strong><p class="muted small">${esc(c.model)} · 理解额外要求与修订方案</p></div>${tag(c.model_configured?'已配置':'待配置',!c.model_configured)}</div><p class="muted small">“已配置”表示检测到本地Key，不代表接口权限或额度已经验证。</p><div class="divider"></div><h3>开始联合测试</h3><p class="muted small">先保存高德与 DeepSeek 的 Key，再确认旅行偏好。进入行程页后，点击「用 DeepSeek 生成行程」才会发起规划。</p></section></div>${currentBudgetPanel()}`;}
+function canRevise(plan) {
+  return isReadyPlan(plan) || (plan?.outcome === 'needs_user_decision' && !!plan.user_decision && !!plan.draft?.stops?.length);
+}
+function explanation() {
+  const plan = shownPlan();
+  if (!isReadyPlan(plan)) return `<div class="notice">请先打开一份可用行程。${button('回到行程','itinerary','secondary')}</div>`;
+  const exchange = S.explanation?.planId === plan.id ? S.explanation : {};
+  return `<div class="page-heading"><h1>解释这份行程</h1></div>
+    <section class="card form-card">
+      <label class="field">你想了解哪一段安排？
+        <textarea id="explanation-question" maxlength="1000" rows="3" required placeholder="例如：第二天为什么在路上花这么久？">${esc(exchange.question || '')}</textarea>
+      </label>
+      <div class="actions">${button('询问','submit-explanation','',S.busy?'disabled':'')}
+        ${button('返回行程','itinerary','secondary')}${button('基于此方案修改','revise','secondary')}</div>
+      ${S.busy ? '<p role="status">正在解释当前行程…</p>' : ''}
+      ${exchange.answer ? `<div role="status"><h2>行程解释</h2>${esc(exchange.answer).replaceAll('\n','<br>')}</div>` : ''}
+    </section>`;
+}
 function revision() {
   const plan = shownPlan();
-  if (plan?.status !== 'ready') return `<div class="notice">请先打开一份已通过检查的方案。${button('回到行程','itinerary','secondary')}</div>`;
+  if (!canRevise(plan)) return `<div class="notice">请先打开一份方案或待取舍草稿。${button('回到行程','itinerary','secondary')}</div>`;
   const input = planRequirements(plan);
   return `<div class="page-heading"><div><h1>修改这次行程</h1>
     <p class="muted">${esc(input?.city || '原行程')} · ${esc(displayTime(plan.created_at))}</p></div></div>
     <section class="card form-card">
       <p>以当前查看的方案为参考，结合已保存的旅行偏好，生成一份新候选。原方案可在规划记录中查看。</p>
       <label class="field">这次想改什么？有哪些必须保留或不可突破的要求？
-        <textarea id="revision-text" maxlength="1500" required rows="5"
+        <textarea id="revision-text" maxlength="1500" rows="5"
           placeholder="例如：必须保留上午的博物馆；希望下午在同一区域游玩；18:00前必须结束。">${esc(S.revisionText)}</textarea>
       </label>
+      <label class="field">本次每日交通硬上限（分钟，可选）
+        <input id="revision-transport-limit" type="number" min="0" max="1440" step="1" value="${esc(S.revisionTransportLimit ?? '')}" placeholder="例如 90">
+      </label>
+      ${plan.revision_transport_limit != null ? '<p class="muted small">清空本次上限会恢复使用旅行偏好中的限制。</p>' : ''}
       <div class="actions">${button('返回原方案','itinerary','secondary')}${button('生成修改后的方案','submit-revision')}</div>
     </section>`;
 }
-const pages = {overview, preferences, hotels, itinerary, settings, revision, attractions, profile};
+const pages = {overview, preferences, hotels, itinerary, settings, explanation, revision, attractions, profile};
 function render() {
   if (!S.draft) return;
   document.querySelectorAll('nav a').forEach(a => {
@@ -904,6 +948,8 @@ function adoptTrip(trip) {
   S.candidate = null;
   S.planHistory = [];
   S.historyOpen = false;
+  S.explanation = null;
+  S.revisionTransportLimit = '';
   S.planningRuns = [];
   S.planningRunsOpen = false;
   S.day = 1;
@@ -953,6 +999,7 @@ async function generate(revisionRequest = {}) {
       mode:'deepseek', expected_requirements_revision:S.trip.requirements_revision, ...revisionRequest,
     });
     S.revisionText = '';
+    S.revisionTransportLimit = '';
     S.candidate = {...candidate, requirements:candidate.requirements || input};
     S.planHistory = [S.candidate, ...S.planHistory.filter(p => p.id !== candidate.id)].slice(0,20);
     if (!recordTicket) S.day = 1;
@@ -1086,6 +1133,7 @@ const actions = {
     if (!check || stalePlan(plan)) return;
     const place = plan.places.find(p=>p.id===check.place_id)?.name || check.place_id;
     S.revisionText = `第${check.day}天 ${check.start_time} 的${place}场次无票。请调整受影响的站点，尽量保留其他安排。`;
+    S.revisionTransportLimit = String(plan.revision_transport_limit ?? '');
     go('revision');
   },
   'resume-sources':() => {
@@ -1094,15 +1142,36 @@ const actions = {
       return generate({source_plan_id:plan.id,resume_sources:true});
     }
   },
-  revise:() => { S.revisionText = ''; go('revision'); },
-  'submit-revision':() => {
-    const field = $('revision-text');
-    if (!field.reportValidity()) return;
-    S.revisionText = field.value.trim();
-    if (!S.revisionText) { toast('请输入具体的修改要求。'); return; }
+  explain:() => go('explanation'),
+  'submit-explanation':() => {
+    const plan = shownPlan(), field = $('explanation-question');
+    if (S.busy || !isReadyPlan(plan) || !S.trip || !field.reportValidity()) return;
+    const question = field.value.trim();
+    if (!question) { toast('请输入要解释的问题。'); return; }
+    const exchange = {planId:plan.id, question, answer:''};
+    S.explanation = exchange;
+    return busy(async () => {
+      const result = await api(`/trips/${S.trip.id}/candidates/${plan.id}/explain`, 'POST', {question});
+      if (S.explanation === exchange) exchange.answer = result.answer;
+    });
+  },
+  revise:() => {
+    S.revisionText = '';
     const plan = shownPlan();
-    if (!isReadyPlan(plan)) return;
-    return generate({source_plan_id:plan.id, revision_notes:S.revisionText});
+    S.revisionTransportLimit = plan?.requirements_revision === S.trip?.requirements_revision
+      ? String(plan?.revision_transport_limit ?? '') : '';
+    go('revision');
+  },
+  'submit-revision':() => {
+    const field = $('revision-text'), limit = $('revision-transport-limit');
+    if (!field.reportValidity() || (limit && !limit.reportValidity())) return;
+    S.revisionText = field.value.trim();
+    S.revisionTransportLimit = limit?.value ?? '';
+    if (!S.revisionText && S.revisionTransportLimit === '') { toast('请输入具体的修改要求。'); return; }
+    const plan = shownPlan();
+    if (!canRevise(plan)) return;
+    return generate({source_plan_id:plan.id, revision_notes:S.revisionText,
+      revision_transport_limit:S.revisionTransportLimit === '' ? null : Number(S.revisionTransportLimit)});
   },
   'query-hotels':() => busy(async () => {
     const input = {...S.draft};
@@ -1121,7 +1190,8 @@ const actions = {
   accept:() => busy(async () => {
     const plan = shownPlan();
     if (!canAccept(plan)) throw Error('此方案未通过检查或已过时，请重新规划后再接受。');
-    S.trip = await api(`/trips/${S.trip.id}/candidates/${plan.id}/accept`, 'POST', {});
+    S.trip = await api(`/trips/${S.trip.id}/candidates/${plan.id}/accept`, 'POST',
+      plan.constraint_exceptions?.length ? {confirm_exceptions:true} : {});
     S.candidate = S.trip.accepted_plan; rememberTrip(S.trip); toast('已接受并保存当前行程。');
   }),
   load:el => busy(async () => {
@@ -1266,6 +1336,13 @@ document.addEventListener('input', event => {
     return;
   }
   if (event.target.id === 'revision-text') S.revisionText = event.target.value;
+  if (event.target.id === 'revision-transport-limit') S.revisionTransportLimit = event.target.value;
+  if (event.target.id === 'explanation-question') {
+    const planId = shownPlan()?.id;
+    if (!planId) return;
+    if (S.explanation?.planId !== planId) S.explanation = {planId, answer:''};
+    S.explanation.question = event.target.value;
+  }
   if (!key) return;
   const value = event.target.value;
   if (key === 'must_visit') {

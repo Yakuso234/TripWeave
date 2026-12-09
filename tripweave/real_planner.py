@@ -29,12 +29,16 @@ from .domain import Itinerary, Requirements, Stop, clock, minutes
 from .draft_contracts import (
     DraftPatchError,
     DraftProposal,
+    PacingExceptionProposal,
     ScopedRevision,
     SkeletonProposal,
+    UserDecisionRequest,
     apply_itinerary_patch,
     check_draft_identity,
+    eligible_pacing_issue,
     hotel_revision_days,
     linked_revision_days,
+    pacing_exceptions,
     packet_context,
 )
 from .evidence import load_evidence
@@ -923,6 +927,10 @@ class PlanningState(TypedDict, total=False):
     planning_phase: str
     assumptions: list[str]
     light_check_failed: bool
+    pacing_exception_proposals: list[PacingExceptionProposal]
+    constraint_exceptions: list[dict]
+    user_decision_request: UserDecisionRequest | None
+    user_decision: dict
 
 
 def model_context(value):
@@ -1708,6 +1716,10 @@ async def run_planning_graph(
             )
             prompt["route_table"] = draft_route_rows(req, data, state["candidate"], maps)
             prompt["ticket_status"] = ticket_status(state["candidate"])
+            if state.get("pacing_exception_proposals"):
+                prompt["prior_pacing_exception_proposals"] = [
+                    item.model_dump(mode="json") for item in state["pacing_exception_proposals"]
+                ]
         if suggestions:
             prompt["assist_suggestions"] = suggestions
         if settings.evidence_first:
@@ -1838,6 +1850,14 @@ async def run_planning_graph(
         )
         update = {
             "candidate": candidate,
+            "pacing_exception_proposals": output.pacing_exception_proposals,
+            "constraint_exceptions": [],
+            "user_decision_request": (
+                decision
+                if (decision := output.user_decision_request)
+                and decision.matches(state.get("issues", []))
+                else None
+            ),
             "query_requests": output.query_requests,
             "assumptions": output.assumptions,
             "information_request": request,
@@ -1847,6 +1867,9 @@ async def run_planning_graph(
             "scope_expansion_pending": False,
             "outcome": None,
             "planning_phase": phase,
+        }
+        proposed_exceptions = {
+            (item.day, item.limit_field) for item in output.pacing_exception_proposals
         }
         if (
             state.get("candidate")
@@ -1859,6 +1882,7 @@ async def run_planning_graph(
                 for i in state["issues"]
                 if i.get("category") == "draft_error"
                 and i.get("code") not in {"query_failed", "route_queries_missing"}
+                and not (eligible_pacing_issue(i) and (i["day"], i["code"]) in proposed_exceptions)
                 and not any(
                     (i.get("code"), i.get("place_id"), i.get("day"))
                     == (current.get("code"), current.get("place_id"), current.get("day"))
@@ -2419,6 +2443,17 @@ async def run_planning_graph(
             update.update(
                 outcome="incomplete", error="草稿和重复查询持续没有新进展，已保留草稿与具体问题。"
             )
+        if (
+            not request
+            and not update["facts_updated"]
+            and (decision := state.get("user_decision_request"))
+            and decision.matches(issues)
+        ):
+            update.update(
+                outcome="needs_user_decision",
+                user_decision=decision.model_dump(mode="json"),
+                error=None,
+            )
         record(update)
         await save_draft({**state, **update}, "evidence")
         return update
@@ -2680,6 +2715,24 @@ async def run_planning_graph(
                 and not d.get("resolved")
             ]
         issues.extend(critical)
+        exceptions = pacing_exceptions(issues, state.get("pacing_exception_proposals", []))
+        if (
+            exceptions
+            and len(exceptions) == len(issues)
+            and all(
+                row["duration_minutes"] is not None
+                for row in draft_route_rows(req, data, state["candidate"], maps)
+            )
+        ):
+            issues = []
+            trace.append(
+                {
+                    "event": "constraint_exceptions",
+                    "detail": "已知路线可行，另列需要用户接受的本次节奏上限例外",
+                }
+            )
+        else:
+            exceptions = []
         outcome = None
         if not issues and assist:
             context = assist_context(state["candidate"], state)
@@ -2705,7 +2758,22 @@ async def run_planning_graph(
             and len(checked) >= settings.max_candidates
         ):
             outcome = "incomplete"
-        return record({"issues": issues, "outcome": outcome, "attempts": len(checked)})
+        decision = state.get("user_decision_request")
+        if not critical and decision and decision.matches(issues):
+            outcome = "needs_user_decision"
+        return record(
+            {
+                "issues": issues,
+                "constraint_exceptions": exceptions,
+                "outcome": outcome,
+                "attempts": len(checked),
+                **(
+                    {"user_decision": decision.model_dump(mode="json")}
+                    if outcome == "needs_user_decision" and decision
+                    else {}
+                ),
+            }
+        )
 
     def review_context(state):
         routes = draft_route_rows(req, data, state["candidate"], maps)
@@ -2739,6 +2807,7 @@ async def run_planning_graph(
             "meal_query_results": list(meal_evidence.values()),
             "draft": state["candidate"].model_dump(mode="json"),
             "program_issues": model_context(state["issues"]),
+            "constraint_exceptions": state.get("constraint_exceptions", []),
             "preference_deviations": preference_deviations(req, state["candidate"], data, maps),
             "ticket_status": ticket_status(state["candidate"]),
             "opening_checks": opening_checks(
@@ -2882,6 +2951,14 @@ async def run_planning_graph(
         update = {
             "review": updated,
             "candidate": revised or state["candidate"],
+            "constraint_exceptions": [],
+            "pacing_exception_proposals": [
+                item
+                for item in state.get("pacing_exception_proposals", [])
+                if revised is None
+                or [s for s in revised.stops if s.day == item.day]
+                == [s for s in original.stops if s.day == item.day]
+            ],
             "query_requests": response.query_requests,
             "information_request": None,
             "planning_phase": "review_revision",
@@ -3023,6 +3100,51 @@ async def run_planning_graph(
     finally:
         if assist:
             await assist.close()
+
+
+async def explain_itinerary(
+    candidate: dict, question: str, settings: Settings, transport=None
+) -> str | None:
+    itinerary = candidate["itinerary"]
+    used = {stop["place_id"] for stop in itinerary["stops"]}
+    context = {
+        "question": question,
+        "itinerary": itinerary,
+        "places": {
+            place["id"]: place["name"]
+            for place in candidate.get("places", [])
+            if place["id"] in used
+        },
+        **{
+            key: candidate.get(key)
+            for key in ("requirements", "route_table", "daily_metrics", "constraint_exceptions")
+        },
+    }
+    async with AsyncOpenAI(
+        api_key=settings.api_key.get_secret_value(),
+        base_url=settings.base_url,
+        http_client=httpx2.AsyncClient(timeout=30, transport=transport, follow_redirects=False),
+        max_retries=0,
+    ) as client:
+        response = await client.chat.completions.create(
+            model=settings.model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "依据所给行程回答用户问题。用户说交通多时，先说明哪天哪些路段耗时、"
+                        "安排保留了哪些需求、实际取舍。只引用记录中的证据，区分地图时长、缓冲和未知路线。"
+                        "用户明确要求修改时，说明可通过「基于此方案修改」发起；这里不重排、不改需求、"
+                        "不查询外部资料、不编造未比较的候选。简洁中文回答。"
+                    ),
+                },
+                {"role": "user", "content": json.dumps(model_context(context), ensure_ascii=False)},
+            ],
+            max_tokens=700,
+            extra_body={"thinking": {"type": "disabled"}},
+        )
+    answer = (response.choices[0].message.content or "").strip() if response.choices else ""
+    return answer or None
 
 
 async def run_plan(
@@ -3262,6 +3384,10 @@ async def run_plan(
         return {
             "status": "ready" if result and not issues and not error else "conflict",
             "outcome": outcome,
+            "constraint_exceptions": progress.get("constraint_exceptions", []) if result else [],
+            "user_decision": progress.get("user_decision")
+            if outcome == "needs_user_decision"
+            else None,
             "itinerary": result.model_dump(mode="json") if result else None,
             "draft": progress["candidate"].model_dump(mode="json")
             if result is None and progress.get("candidate")

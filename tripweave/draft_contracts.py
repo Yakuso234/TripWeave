@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError, model_valid
 
 from .domain import Itinerary, Requirements, Stop, StopKind
 from .maps import transport_allowed
+from .pacing import WAIVABLE_LIMITS, WaivableLimit
 from .planning_assist import AssistDecision, AssistRequest
 from .planning_contracts import Contract, PlaceId, PlanningNeed, ResearchField
 
@@ -65,6 +66,57 @@ class ResearchRejection(Contract):
     reason: Reason
 
 
+class PacingExceptionProposal(Contract):
+    day: int = Field(ge=1, le=7)
+    limit_field: WaivableLimit
+    reason: Reason
+
+
+class UserDecisionRequest(Contract):
+    day: int = Field(ge=1, le=7)
+    issue_code: Literal[
+        "connection",
+        "transfer_duration",
+        "visit_constraint",
+        "reported_opening_window",
+        "max_attractions",
+        "max_sightseeing_minutes",
+        "max_sightseeing_ratio",
+        "max_transport_minutes",
+    ]
+    question: Reason
+    options: list[Reason] = Field(min_length=2, max_length=3)
+
+    def matches(self, issues: list[dict]) -> bool:
+        return any(
+            issue.get("category") == "draft_error"
+            and issue.get("day") == self.day
+            and issue.get("code") == self.issue_code
+            for issue in issues
+        )
+
+
+def pacing_exceptions(issues: list[dict], proposals: list[PacingExceptionProposal]) -> list[dict]:
+    reasons = {(item.day, item.limit_field): item.reason for item in proposals}
+    return [
+        {
+            **issue,
+            "excess": round(issue["actual"] - issue["limit"], 2),
+            "reason": reasons[issue["day"], issue["code"]],
+        }
+        for issue in issues
+        if eligible_pacing_issue(issue) and (issue["day"], issue["code"]) in reasons
+    ]
+
+
+def eligible_pacing_issue(issue: dict) -> bool:
+    return (
+        issue.get("category") == "draft_error"
+        and issue.get("code") in WAIVABLE_LIMITS
+        and {"day", "limit", "actual"}.issubset(issue)
+    )
+
+
 class EvidenceRequests(Contract):
     query_requests: list[QueryRequest] = Field(max_length=24)
     information_needs: list[PlanningNeed] = Field(max_length=5)
@@ -72,6 +124,10 @@ class EvidenceRequests(Contract):
     assumptions: list[Annotated[str, Field(min_length=1, max_length=300)]] = Field(max_length=10)
     assist_requests: list[AssistRequest] = Field(default_factory=list, max_length=2)
     assist_decisions: list[AssistDecision] = Field(default_factory=list, max_length=8)
+    pacing_exception_proposals: list[PacingExceptionProposal] = Field(
+        default_factory=list, max_length=28, description="本稿需由用户接受的逐日节奏上限例外"
+    )
+    user_decision_request: UserDecisionRequest | None = None
 
 
 class DraftProposal(EvidenceRequests):

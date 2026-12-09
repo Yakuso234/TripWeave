@@ -72,6 +72,43 @@ test('saved requirement changes cannot make an old candidate eligible again', ()
   assert.match(h.itinerary(), /data-action="accept"[^>]*disabled/);
 });
 
+test('a traffic complaint requests an explanation of the selected plan', async () => {
+  const h = harness(), original = h.S.candidate;
+  assert.match(h.itinerary(), /解释这份行程/);
+  h.actions.explain();
+  const field = h.document.getElementById('explanation-question');
+  Object.assign(field, {value:'交通太多了', reportValidity:() => true});
+  const calls = [];
+  h.context.fetch = async (url, options) => {
+    calls.push([url, JSON.parse(options.body)]);
+    return {ok:true, json:async () => ({answer:'地图交通 95 分钟'})};
+  };
+  await h.actions['submit-explanation']();
+  assert.deepEqual(calls, [['/api/trips/trip-1/candidates/candidate-1/explain', {question:'交通太多了'}]]);
+  assert.equal(h.S.candidate, original);
+  assert.equal(h.S.trip.accepted_version, 0);
+  assert.match(h.document.getElementById('app').innerHTML,/地图交通 95 分钟/);
+});
+
+test('a checked cap exception is marked on its day and explicitly accepted', async () => {
+  const h = harness(), plan = h.S.candidate;
+  plan.constraint_exceptions = [{day:2,message:'第2天交通95分钟，超出90分钟上限',reason:'保留预约'}];
+  const daily = () => h.itinerary().split('id="daily-plan-heading"')[1].split('规划依据与检查记录')[0];
+  assert.match(h.itinerary(), /接受行程及本次例外/);
+  assert.doesNotMatch(daily(), /保留预约/);
+  h.S.day = 2;
+  assert.match(daily(), /保留预约/);
+  let sent;
+  h.context.fetch = async (url, options) => {
+    assert.match(url, /candidates\/candidate-1\/accept$/);
+    sent = JSON.parse(options.body);
+    return {ok:true, json:async () => ({...h.S.trip, accepted_version:1, accepted_plan:plan})};
+  };
+  await h.actions.accept();
+  assert.deepEqual(sent, {confirm_exceptions:true});
+  assert.match(h.itinerary(), /本次已接受的上限例外/);
+});
+
 test('plan display and JSON export keep the original city, date and party size', async () => {
   const h = harness();
   h.changeDraft('city', '杭州');

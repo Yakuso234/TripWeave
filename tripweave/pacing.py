@@ -3,14 +3,23 @@
 The model chooses the experience. This module measures it; it never moves or deletes stops.
 """
 
+from typing import Literal, get_args
+
 from .domain import Itinerary, Requirements, minutes
+
+WaivableLimit = Literal[
+    "max_attractions", "max_sightseeing_minutes", "max_sightseeing_ratio", "max_transport_minutes"
+]
+WAIVABLE_LIMITS = frozenset(get_args(WaivableLimit))
 
 REQUIREMENT_POLICY = (
     "需求分为三类。硬要求：旅行范围、明确必去/已选景点、手选酒店、固定预约、visit_constraints明确窗口，"
     "以及用户在notes、custom_*或本次revision_request中明确不可突破的条件；冲突时不能偷偷放宽或删掉。"
     "软目标：普通兴趣、节奏、四项数值、出发/结束期望和期望金额；strict_preferences列出的数值/时间项才是程序锁定上限。"
     "不能仅因字段名含max就把它当硬上限，也不要因文字没有「必须」二字就忽略明确限制（如「不坐出租车」）。"
-    "明确硬要求优先于普通目标，本次明确修改优先于旧偏好；两项硬要求矛盾时具体指出，不能自行选一项违背。"
+    "明确硬要求优先于普通目标，本次明确修改优先于旧偏好；冲突时说清涉及的要求和取舍。"
+    "实际交通衔接、必去窗口、固定预约、手选酒店及其他明确硬条件仍须满足；"
+    "只有程序已锁定的逐日景点数、游玩分钟、游玩占比和交通分钟上限可以作为一次性例外提请用户接受。"
     "在不违反硬要求和实际衔接的前提下综合权衡体验，不为轻微偏离自动删景点、压缩必要停留或反复重排。"
     "偏离软目标时在summary简述期望/实际、原因与收益；不能声称全部满足，也不能只说「体验更好」。"
     "例如交通期望90分钟而实际107分钟可有理由保留；地图需56分钟却只留40分钟仍必须修正。"

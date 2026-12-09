@@ -107,6 +107,17 @@ REVIEW_RESPONSE_INSTRUCTIONS = """使用respond_to_review输出合同逐项修�
 结合当前草稿与已核实证据回应。仅引用已知地点ID，保留必去景点、必要停留、正餐和明确休息，遵守预约与手选酒店要求。过夜日以所选酒店收尾，末站kind为hotel。修改站点时遵循以下时间规则。
 """
 
+CONFLICT_RULES = """
+【硬要求冲突与用户取舍】
+先根据已查路线和时窗尝试同时满足要求。若可通过调整可选点、片区或时段解决，正常提交，保留必去、预约和必要休息。
+若只有已锁定的逐日节奏上限无法合理满足，且已查交通、营业与预约支持当前安排，保留可执行草稿。按天和limit_field填写
+pacing_exception_proposals，用reason说明保留的具体安排、为什么值得超出、要守住上限须放弃或改变什么。
+程序重算实际值和上限，用户在页面决定是否接受本次例外。每份草稿列出仍需要的例外；正常满足时留空。
+只有在结合证据尝试调整后，仍缺少用户对两个具体要求的取舍才暂停。对照validation_issues的day和code填写
+user_decision_request，问题写清冲突的安排、各选项会改变什么。保留草稿供核对。先修复能修复的草稿错误，
+普通资料待确认沿用既有流程。不能用例外掩盖赶不上预约、真实时段冲突或交通衔接不足。
+"""
+
 
 def planner_instructions(
     phase: Literal["first_draft", "revision", "review_response"], *, scoped: bool = False
@@ -118,6 +129,7 @@ def planner_instructions(
             + FIRST_DRAFT_INSTRUCTIONS.format(timing_rules=TIMING_RULES)
             + RESEARCH_RULES
             + WEATHER_RULES
+            + CONFLICT_RULES
         )
     if phase == "revision":
         output = SCOPED_REVISION_OUTPUT if scoped else REVISION_OUTPUT
@@ -126,6 +138,7 @@ def planner_instructions(
             + REVISION_INSTRUCTIONS.format(output_contract=output, timing_rules=TIMING_RULES)
             + RESEARCH_RULES
             + WEATHER_RULES
+            + CONFLICT_RULES
         )
     if phase == "review_response":
         return REQUIREMENT_POLICY + REVIEW_RESPONSE_INSTRUCTIONS + TIMING_RULES + WEATHER_RULES
