@@ -62,7 +62,7 @@ class ModelUsageRecorder:
             return
         role = self._role.get()
         stage = self._stage.get()
-        reserve_planner_request = role in {"experience", "constraint", "checker"}
+        reserve_planner_request = role in {"experience", "constraint", "checker", "revision_child"}
         if self.max_requests is not None and len(self.calls) >= (
             self.max_requests - reserve_planner_request
         ):

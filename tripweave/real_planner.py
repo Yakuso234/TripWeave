@@ -48,7 +48,13 @@ from .evidence import load_evidence
 from .maps import MapClient, MapError, PlaceUnresolved, cached_route, distance
 from .model_usage import ModelUsageRecorder
 from .pacing import daily_metrics, pacing_issues
-from .planning_assist import PLANNER_ASSIST_INSTRUCTIONS, AssistSession, advice_applied, fingerprint
+from .planning_assist import (
+    PLANNER_ASSIST_INSTRUCTIONS,
+    SKELETON_ASSIST_INSTRUCTIONS,
+    AssistSession,
+    advice_applied,
+    fingerprint,
+)
 from .planning_check import SemanticCheckSession
 from .planning_continuation import PlanningContinuation, fact_key
 from .planning_contracts import (
@@ -68,6 +74,7 @@ from .planning_review import (
     validate_positions,
     validate_response,
 )
+from .planning_revision import REVISION_DISPATCH_INSTRUCTIONS, RevisionBatch
 from .query_executor import MAX_BATCH_QUERIES, QueryExecutor, query_key
 from .research_evidence import FIELD_NAMES, diagnostic, usable_research_fact
 from .route_evidence import hotel_comparisons, hotel_shortlist, planned_legs, route_table
@@ -954,6 +961,7 @@ class PlanningState(TypedDict, total=False):
     user_decision_request: UserDecisionRequest | None
     user_decision: dict
     check_findings: list[dict]
+    revision_evidence_followup: list[dict]
 
 
 def model_context(value):
@@ -1275,6 +1283,7 @@ async def run_planning_graph(
         else None
     )
     checked_semantics = set()
+    revision_followups_seen = set()
     semantic_checks = []
     check_decision_turn_used = False
     progress["semantic_checks"] = semantic_checks
@@ -1585,7 +1594,7 @@ async def run_planning_graph(
                 response = await agent.run(
                     json.dumps(prompt, ensure_ascii=False),
                     instructions=SKELETON_INSTRUCTIONS
-                    + (PLANNER_ASSIST_INSTRUCTIONS if assist else ""),
+                    + (SKELETON_ASSIST_INSTRUCTIONS if assist else ""),
                     output_type=ToolOutput(SkeletonProposal, name="plan_skeleton", strict=False),
                     usage=usage,
                     usage_limits=UsageLimits(request_limit=settings.max_requests),
@@ -1798,6 +1807,12 @@ async def run_planning_graph(
         if days:
             prompt["revision_days"] = sorted(days)
             prompt["hotel_revision_days"] = sorted(hotel_revision_days(req))
+        batch = None
+        if phase == "revision" and settings.evidence_first and assist:
+            prompt["revision_evidence_followup"] = state.get("revision_evidence_followup", [])
+            batch = RevisionBatch(
+                agent, req, source_draft, days, prompt, settings, usage, recorder, trace
+            )
         trace.append(
             {
                 "event": "agent",
@@ -1812,10 +1827,13 @@ async def run_planning_graph(
         try:
             with recorder.stage(phase) if recorder else nullcontext():
                 response = await agent.run(
-                    json.dumps(prompt, ensure_ascii=False),
+                    json.dumps(
+                        batch.evidence.compact(prompt) if batch else prompt, ensure_ascii=False
+                    ),
                     instructions=planner_instructions(phase, scoped=bool(days))
                     + (TIMED_DRAFT_EVIDENCE if skeleton else "")
-                    + (PLANNER_ASSIST_INSTRUCTIONS if assist else ""),
+                    + (PLANNER_ASSIST_INSTRUCTIONS if assist else "")
+                    + (REVISION_DISPATCH_INSTRUCTIONS if batch else ""),
                     output_type=ToolOutput(
                         ScopedRevision if days else DraftProposal,
                         name="draft_proposal",
@@ -1824,12 +1842,24 @@ async def run_planning_graph(
                     usage=usage,
                     usage_limits=UsageLimits(request_limit=settings.max_requests),
                     model_settings=settings.generation_settings("planner"),
+                    toolsets=[batch.toolset] if batch else None,
                 )
         except UsageLimitExceeded:
             return record(
                 {"outcome": "incomplete", "error": "模型轮次预算已用完，当前草稿未通过完整流程。"}
             )
+        finally:
+            if batch:
+                await batch.close()
         output = response.output
+        base = state.get("candidate")
+        try:
+            if output.revision_batch_id:
+                if not batch:
+                    raise DraftPatchError("本轮没有可供复核的子规划结果。")
+                base = batch.reviewed_base(output.revision_batch_id)
+        except DraftPatchError as exc:
+            return record({"outcome": "incomplete", "error": str(exc)})
         if findings:
             for item in findings:
                 item["planner_decision_reason"] = output.check_decision_reason
@@ -1837,7 +1867,7 @@ async def run_planning_graph(
             try:
                 extra = linked_revision_days(
                     req,
-                    state["candidate"],
+                    base,
                     output.patch,
                     days,
                     output.scope_reason,
@@ -1863,9 +1893,7 @@ async def run_planning_graph(
                                 "scope_expansion_pending": True,
                             }
                         )
-                candidate = apply_itinerary_patch(
-                    req, state["candidate"], output.patch, days | extra
-                )
+                candidate = apply_itinerary_patch(req, base, output.patch, days | extra)
             except DraftPatchError as exc:
                 return record({"outcome": "incomplete", "error": str(exc)})
         else:
@@ -1922,6 +1950,9 @@ async def run_planning_graph(
             "facts_updated": False,
             "evidence_revision_days": None,
             "scope_expansion_pending": False,
+            "revision_evidence_followup": (
+                batch.approved_followup(output, revision_followups_seen) if batch else []
+            ),
             "outcome": None,
             "planning_phase": phase,
         }
@@ -2025,13 +2056,10 @@ async def run_planning_graph(
             latest = {**state, **update}
             if assist and not assist.initial_attempted:
                 assist.initial_attempted = True
-                focus = next((r for r in requests if r.role == "constraint"), None)
-                question = "检查首次带时刻的完整草稿，优先找可能导致返修的问题。"
-                if focus:
-                    question = f"{question} 排程关注：{focus.question}"[:420]
+                question = (
+                    "首稿只核对跨天住宿、行李与离城的衔接遗漏，以及用户已确认事实和站点备注的冲突。"
+                )
                 request = assist.full_constraint_request(candidate, question)
-                if focus:
-                    request = request.model_copy(update={"effort": focus.effort})
                 assist.launch(
                     [request],
                     candidate,
@@ -2040,7 +2068,6 @@ async def run_planning_graph(
                     forecast_for_advisor,
                     stage="initial_precheck",
                 )
-                requests = [r for r in requests if r.role != "constraint"]
             launch_assist(requests, candidate, latest)
         return update
 
@@ -3270,14 +3297,23 @@ async def run_planning_graph(
             return "propose"
         if state.get("information_request"):
             return "research_information"
-        return "propose" if state["issues"] or state.get("facts_updated") else "check_candidate"
+        return (
+            "propose"
+            if state["issues"]
+            or state.get("facts_updated")
+            or state.get("revision_evidence_followup")
+            else "check_candidate"
+        )
 
     def after_research(state):
         if state.get("outcome"):
             return END
         return (
             "propose"
-            if not state.get("candidate") or state.get("evidence_revision_days") or state["issues"]
+            if not state.get("candidate")
+            or state.get("evidence_revision_days")
+            or state["issues"]
+            or state.get("revision_evidence_followup")
             else "check_candidate"
         )
 

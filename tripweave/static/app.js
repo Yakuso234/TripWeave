@@ -395,7 +395,7 @@ function costPanel(plan) {
     <details><summary>计算口径与价格版本</summary><p class="small">模型费用＝（缓存命中 tokens × 命中价＋未命中 tokens × 未命中价＋输出 tokens × 输出价）÷ 1,000,000；各单价单位为元/百万 tokens。思考已包含在输出中，不再加一次。搜索仅成功且非空计费。${cost.fetch ? '正文读取成功且返回正文时计费。' : ''}</p><p class="muted small">${esc(cost.tariff?.version || '未记录')} · 核对 ${esc(cost.tariff?.verified_date || '未记录')} · 按北京时间判断时段，节假日历不足时给区间。</p><ul class="small">${Object.entries(cost.tariff?.models || {}).map(([model,tiers])=>`<li>${esc(model)}：空闲 ${esc((tiers.off_peak||[]).join(' / '))}；高峰 ${esc((tiers.peak||[]).join(' / '))}（依次为命中、未命中、输出价）</li>`).join('')}</ul><a class="small" href="https://api-docs.deepseek.com/zh-cn/quick_start/pricing/" target="_blank" rel="noopener noreferrer">查看官方价格 ↗</a></details></div>`;
 }
 const MODEL_ROLE_LABELS = {planner:'排程',research:'研究',reviewer:'校验',experience:'体验',
-  constraint:'约束预检',checker:'检查'};
+  constraint:'约束预检',checker:'检查',revision_child:'子规划'};
 function usagePanel(plan) {
   const observation = plan.usage_observation;
   const stats = plan.usage;

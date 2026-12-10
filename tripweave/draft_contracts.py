@@ -178,6 +178,7 @@ class EvidenceRequests(Contract):
 
 class DraftProposal(EvidenceRequests):
     draft: Itinerary
+    revision_batch_id: str | None = Field(default=None, max_length=80)
 
 
 class SkeletonStop(Contract):
@@ -225,6 +226,7 @@ class ScopedRevision(EvidenceRequests):
     patch: ItineraryPatch
     additional_revision_days: list[int] = Field(default_factory=list, max_length=7)
     scope_reason: Reason | None = None
+    revision_batch_id: str | None = Field(default=None, max_length=80)
 
 
 class DraftPatchError(ValueError):

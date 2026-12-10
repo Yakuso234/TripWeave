@@ -527,10 +527,13 @@ async def test_assisted_delivery_still_requires_program_timing_checks():
                     ],
                 },
             )
-        assert names == {"draft_proposal"}
+        assert "draft_proposal" in names
         phases.append(prompt["task"])
         if prompt["task"] == "first_draft":
+            assert names == {"draft_proposal"}
             return reply("draft_proposal", packet(broken, queries=[]))
+        assert "assign_revision" in names
+        assert body["reasoning_effort"] == "high"
         (issue,) = prompt["validation_issues"]
         assert issue["code"] == "connection"
         assert prompt["revision_days"] == [1]

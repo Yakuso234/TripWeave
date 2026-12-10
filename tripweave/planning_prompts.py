@@ -76,13 +76,13 @@ research_limits核对营业、入场和预约。已查路线直接用，避免�
 如果调整新增必要路线，只补变化的路段。保留用户必去、固定预约及正餐休息。未核实内容如实标明。
 """
 
-REVISION_OUTPUT = "修订阶段输出DraftProposal：完整draft、query_requests查询清单、information_needs关键缺口、assumptions暂定事项。没有普通工具可调用。\n"
+REVISION_OUTPUT = "修订阶段输出DraftProposal：完整draft、query_requests查询清单、information_needs关键缺口、assumptions暂定事项。地图和研究请求仍通过清单提交。\n"
 SCOPED_REVISION_OUTPUT = (
     "局部修订返回patch、query_requests、information_needs和assumptions。patch.days只列要替换的日期，"
     "每项给该日完整stops；只补查询可返回空days。其他日期由程序保留。"
     "默认修改revision_days。确有跨天联动时，把所有需要改动的日期一起提交到patch.days，"
     "用scope_reason说明为何要同时改这些日期。更换自动酒店时完整提交hotel_revision_days中的受影响日期。"
-    "没有普通工具可调用。\n"
+    "地图和研究请求仍通过清单提交。\n"
 )
 
 REVISION_INSTRUCTIONS = """你是旅行规划Agent，按本次需求和已获取证据提出方案，不执行预约、订房、支付或其他副作用。
