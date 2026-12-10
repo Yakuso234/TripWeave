@@ -1364,3 +1364,66 @@ test('semantic check reports show evidence and planner decisions independently o
   assert.match(settings,/排程、研究、体验和检查共享/);
   assert.match(settings,/检查 2500 tokens/);
 });
+
+test('choosing a paused option prefills revision and saves edited requirements before planning', async () => {
+  const h = harness(), plan = h.S.candidate;
+  const stop = {...plan.itinerary.stops[0], day:2};
+  Object.assign(plan, {
+    status:'conflict', outcome:'needs_user_decision', itinerary:null, draft:{stops:[stop]},
+    user_decision:{day:2, question:'需要提前出发吗？', options:['提前 30 分钟出发','修改预约']},
+    must_visit_ids:['p'],
+  });
+  h.S.planHistory = [plan];
+  h.actions['show-candidate']({dataset:{id:plan.id}});
+  assert.equal(h.S.day, 2);
+  assert.match(h.itinerary(), /请确认你的取舍 · 第 2 天/);
+  assert.match(h.itinerary(), /第 2 天 · 暂定/);
+  assert.equal(h.canAccept(), false);
+  h.changeDraft('booking_start', '14:30');
+  h.changeDraft('booking_end', '15:30');
+  const calls = [];
+  h.context.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    calls.push({url, method:options.method, body});
+    const data = options.method === 'PUT'
+      ? {...h.S.trip, requirements:copy(h.S.draft), requirements_revision:2}
+      : {...plan, id:'revised', requirements_revision:2, requirements:copy(h.S.draft),
+        status:'ready', outcome:'ready', draft:null, itinerary:{stops:[stop]}, user_decision:null};
+    return {ok:true, json:async()=>data};
+  };
+  h.actions['choose-decision']({dataset:{option:'0'}});
+  assert.equal(calls.length, 0);
+  assert.match(h.document.getElementById('app').innerHTML, /提前 30 分钟出发/);
+  const field = h.document.getElementById('revision-text');
+  Object.assign(field,{reportValidity:()=>true,value:h.S.revisionText});
+  Object.assign(h.document.getElementById('revision-transport-limit'),{reportValidity:()=>true,value:''});
+  await h.actions['submit-revision']();
+  assert.deepEqual(calls.map(({url,method})=>[url,method]), [
+    ['/api/trips/trip-1/requirements','PUT'], ['/api/trips/trip-1/plan','POST']
+  ]);
+  assert.equal(calls[0].body.expected_revision, 1);
+  assert.equal(calls[0].body.booking_start, '14:30');
+  assert.equal(calls[1].body.expected_requirements_revision, 2);
+  assert.equal(calls[1].body.source_plan_id, plan.id);
+  assert.equal(calls[1].body.revision_notes, '提前 30 分钟出发');
+});
+
+test('an unresolved route opens the affected day and distinguishes a failed checker', () => {
+  const h = harness(), plan = h.S.candidate;
+  Object.assign(plan, {
+    status:'conflict', outcome:'incomplete', itinerary:null,
+    draft:{stops:[{day:2,place_id:'p',kind:'activity',start_time:'10:00',end_time:'11:00'}]},
+    route_table:[{day:2,stop_number:1,status:'unavailable',origin_id:'o',destination_id:'p'}],
+    issues:[{code:'route_unavailable',day:2,stop_number:1,place_id:'p',message:'该段交通需要重排'}],
+    trace:[{event:'checker_unavailable',role:'checker',reason:'TimeoutError'}],
+  });
+  h.S.planHistory = [plan];
+  h.actions['show-candidate']({dataset:{id:plan.id}});
+  assert.equal(h.S.day, 2);
+  const html = h.itinerary();
+  assert.match(html, /每日草稿 · 路线未通过/);
+  assert.match(html, /本段耗时未查到 · 需要调整路线或站点/);
+  assert.match(html, /独立检查未完成 · 检查超时/);
+  assert.match(html, /data-action="accept"[^>]*disabled/);
+  assert.doesNotMatch(html, /data-action="revise"/);
+});

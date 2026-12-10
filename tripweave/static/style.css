@@ -135,6 +135,9 @@ section.summary-card{position:static}
 .itinerary-summary { padding: 18px 24px; }
 .itinerary-summary > .section-title { margin: 0 0 12px; flex-wrap: wrap; gap: 8px; }
 .itinerary-summary > .notice { margin-bottom: 0; }
+.decision-panel p { margin-bottom: 8px; }
+.decision-options { display: grid; gap: 8px; margin: 12px 0; }
+.decision-options .btn { min-height: 44px; white-space: normal; text-align: left; overflow-wrap: anywhere; }
 .daily-plan h2 { margin-bottom: 6px; }
 .daily-plan .day-tabs { margin: 12px 0; }
 .timeline, .stop > :last-child { min-width: 0; overflow-wrap: anywhere; }
