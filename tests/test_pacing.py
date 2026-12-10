@@ -101,6 +101,20 @@ def test_ratio_denominator_does_not_shrink_with_early_finish_or_expand_with_blan
     assert row["sightseeing_minutes"] == 60
 
 
+async def test_transit_still_needs_a_feasible_connection_and_does_not_count_as_sightseeing():
+    requirements, maps = req(), Maps()
+    plan = Itinerary(
+        summary="在车站集合后游览",
+        stops=[stop("p", "09:15", "10:00", "transit"), stop("q", "10:05", "11:05")],
+    )
+    issues = await validate(requirements, plan, data(maps), maps)
+    assert [(issue["code"], issue["stop_number"]) for issue in issues] == [("connection", 2)]
+    row = daily_metrics(requirements, plan, [], {1: 20})[0]
+    assert row["attraction_count"] == 1
+    assert row["sightseeing_minutes"] == 60
+    assert row["transport_minutes"] == 20
+
+
 async def test_transport_includes_first_leg_meal_legs_and_hotel_return_and_next_day_origin():
     requirements = req(
         days=2, max_transport_minutes=29, strict_preferences=["max_transport_minutes"]

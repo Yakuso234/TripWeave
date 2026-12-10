@@ -7,6 +7,7 @@ import httpx2
 import pytest
 from draft_helpers import packet, phase_packet
 from fastapi.testclient import TestClient
+from pydantic_ai.exceptions import UsageLimitExceeded
 from test_planning_research import fact, search_plan_args, sources
 from test_planning_research import final as research_final
 from test_planning_workflow import gap, itinerary, map_response, requirements, tool_names
@@ -290,6 +291,22 @@ async def test_role_context_does_not_leak_across_concurrent_runs():
     assert recorder.calls[-1]["role"] == "planner"
 
 
+@pytest.mark.parametrize("role", ["checker", "constraint", "experience"])
+async def test_advice_request_reserves_last_planning_request(role):
+    recorder = ModelUsageRecorder(max_requests=2)
+
+    def request():
+        return httpx2.Request("POST", "https://api.deepseek.com/chat/completions", json={})
+
+    await recorder.request(request())
+    with recorder.role(role), pytest.raises(UsageLimitExceeded):
+        await recorder.request(request())
+    await recorder.request(request())
+    assert [row["role"] for row in recorder.calls] == ["planner", "planner"]
+    with pytest.raises(UsageLimitExceeded):
+        await recorder.request(request())
+
+
 def test_active_config_exposes_budget_not_credentials(tmp_path):
     with TestClient(create_app(str(tmp_path / "config.db"))) as client:
         budget = client.get("/api/config").json()["planning_budget"]
@@ -299,6 +316,7 @@ def test_active_config_exposes_budget_not_credentials(tmp_path):
         "planner_max_output_tokens": None,
         "research_max_output_tokens": None,
         "assisted_planning": True,
+        "checker_max_output_tokens": None,
         "input_token_limit": None,
     }
     with pytest.raises(ValueError):

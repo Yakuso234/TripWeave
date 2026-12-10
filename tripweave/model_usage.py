@@ -20,7 +20,7 @@ def planning_budget(settings) -> dict:
         "planner_max_output_tokens": settings.planner_max_tokens,
         "research_max_output_tokens": settings.research_max_tokens,
         **(
-            {"assisted_planning": True}
+            {"assisted_planning": True, "checker_max_output_tokens": settings.checker_max_tokens}
             if settings.assisted_planning
             else {"reviewer_max_output_tokens": settings.reviewer_max_tokens}
         ),
@@ -62,8 +62,9 @@ class ModelUsageRecorder:
             return
         role = self._role.get()
         stage = self._stage.get()
+        reserve_planner_request = role in {"experience", "constraint", "checker"}
         if self.max_requests is not None and len(self.calls) >= (
-            self.max_requests - (role in {"experience", "constraint"} and stage != "final_precheck")
+            self.max_requests - reserve_planner_request
         ):
             raise UsageLimitExceeded("规划模型请求预算已用完")
         try:

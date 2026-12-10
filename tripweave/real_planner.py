@@ -27,9 +27,11 @@ from .api_cost import estimate_cost
 from .attraction_picker import attraction_keywords
 from .domain import Itinerary, Requirements, Stop, clock, minutes
 from .draft_contracts import (
+    DECISION_ISSUE_CODES,
     DraftPatchError,
     DraftProposal,
     PacingExceptionProposal,
+    RequiredVisitExceptionProposal,
     ScopedRevision,
     SkeletonProposal,
     UserDecisionRequest,
@@ -37,6 +39,7 @@ from .draft_contracts import (
     check_draft_identity,
     eligible_pacing_issue,
     hotel_revision_days,
+    issue_reference,
     linked_revision_days,
     pacing_exceptions,
     packet_context,
@@ -46,6 +49,7 @@ from .maps import MapClient, MapError, PlaceUnresolved, cached_route, distance
 from .model_usage import ModelUsageRecorder
 from .pacing import daily_metrics, pacing_issues
 from .planning_assist import PLANNER_ASSIST_INSTRUCTIONS, AssistSession, advice_applied, fingerprint
+from .planning_check import SemanticCheckSession
 from .planning_continuation import PlanningContinuation, fact_key
 from .planning_contracts import (
     PlanningInformationRequest,
@@ -482,6 +486,8 @@ def leg_timing_issues(
             stop_number=stop_number,
             place_id=stop.place_id,
             field="transfer.arrival_time",
+            origin_id=previous["id"],
+            destination_id=target["id"],
             departure_time=timing.departure_time,
             scheduled_arrival=timing.arrival_time,
             available_minutes=minutes(timing.arrival_time) - departure,
@@ -546,9 +552,22 @@ def leg_timing_issues(
     return issues
 
 
+def unavailable_route_issue(day: int, number: int, origin: dict, target: dict) -> dict:
+    return {
+        "category": "draft_error",
+        "code": "route_unavailable",
+        "day": day,
+        "stop_number": number,
+        "place_id": target["id"],
+        "origin_id": origin["id"],
+        "destination_id": target["id"],
+        "message": f"第{day}天第{number}站：{origin['name']}到{target['name']}的耗时无法核实，请改用可核实的路线或调整站点。",
+    }
+
+
 async def validate(req: Requirements, output: Itinerary, data: dict, maps: MapClient) -> list[dict]:
     errors = []
-    known_travel_by_day: dict[int, int] = {}
+    known_travel_by_day: dict[int, int | None] = {}
     pending_routes = {tuple(pair) for pair in data.get("pending_route_checks", [])}
 
     def fail(code, message, **details):
@@ -623,12 +642,14 @@ async def validate(req: Requirements, output: Itinerary, data: dict, maps: MapCl
                 )
             if (previous["id"], target["id"]) in pending_routes:
                 leg = cached_route(maps.cache, previous["id"], target["id"], req.transport)
-                # With no estimate, only enforce what is already proven by the known legs.
-                travel_minutes = leg["duration_minutes"] if leg else 0
             else:
                 leg = await maps.route(previous, target, req.city, req.transport)
-                travel_minutes = leg["duration_minutes"]
-            known_travel_by_day[day] += travel_minutes
+            travel_minutes = leg["duration_minutes"] if leg else 0
+            if leg is None and previous["id"] != target["id"]:
+                errors.append(unavailable_route_issue(day, stop_number, previous, target))
+                known_travel_by_day[day] = None
+            elif known_travel_by_day[day] is not None:
+                known_travel_by_day[day] += travel_minutes
             errors.extend(
                 leg_timing_issues(day, stop_number, stop, previous, target, end, travel_minutes)
             )
@@ -734,7 +755,7 @@ async def validate(req: Requirements, output: Itinerary, data: dict, maps: MapCl
     closed = confirmed_closed_replacements(req, data, output)
     for place in data.get("must_visit", []):
         if place["id"] not in visits and not any(place["id"] == original for original, _ in closed):
-            fail("must_visit", f"未安排必去景点：{place['name']}")
+            fail("must_visit", f"未安排必去景点：{place['name']}", place_id=place["id"])
     if booking and not any(is_legacy_booking(stop) for stop, _ in booking_occurrences):
         occurrences = [
             {
@@ -928,9 +949,11 @@ class PlanningState(TypedDict, total=False):
     assumptions: list[str]
     light_check_failed: bool
     pacing_exception_proposals: list[PacingExceptionProposal]
+    required_visit_exception_proposals: list[RequiredVisitExceptionProposal]
     constraint_exceptions: list[dict]
     user_decision_request: UserDecisionRequest | None
     user_decision: dict
+    check_findings: list[dict]
 
 
 def model_context(value):
@@ -1012,7 +1035,7 @@ def draft_route_rows(req, data, draft, maps):
     pending = {tuple(pair) for pair in data.get("pending_route_checks", [])}
     for row in rows:
         if row["status"] == "unknown" and (row["origin_id"], row["destination_id"]) in pending:
-            row["status"] = "awaiting_user_confirmation"
+            row["status"] = "unavailable"
     return rows
 
 
@@ -1246,12 +1269,20 @@ async def run_planning_graph(
         if continuation:
             assist.history.extend(continuation.assist_suggestions)
         progress["assist_suggestions"] = assist.history
+    checker = (
+        SemanticCheckSession(assist_models["checker"], settings, usage, recorder, trace)
+        if assist_models and "checker" in assist_models
+        else None
+    )
+    checked_semantics = set()
+    semantic_checks = []
+    check_decision_turn_used = False
+    progress["semantic_checks"] = semantic_checks
     advisory_weather = {}
     repeated = {}
     checked = set()
     compared_hotel_anchors = set()
     delivered_meal_decisions = set()
-    reported_unavailable_routes = set()
     reported_unresolved_places = set()
     replacement_baseline = None
     research_attempts = dict(continuation.search_attempts) if continuation else {}
@@ -1377,6 +1408,8 @@ async def run_planning_graph(
         return advisory_weather[key]
 
     def launch_assist(requests, snapshot, state):
+        if isinstance(snapshot, Itinerary):
+            requests = [request for request in requests if request.role == "constraint"]
         if assist and requests:
             assist.launch(
                 requests, snapshot, assist_context(snapshot, state), executor, forecast_for_advisor
@@ -1628,9 +1661,7 @@ async def run_planning_graph(
         skeleton = state.get("skeleton") if phase == "first_draft" else None
         source_draft = state.get("candidate") or skeleton
         suggestions = (
-            await assist.take(
-                source_draft, assist_context(source_draft, state), executor, wait_for_initial=True
-            )
+            await assist.take(source_draft, assist_context(source_draft, state), executor)
             if assist and source_draft and assist.tasks
             else []
         )
@@ -1662,7 +1693,14 @@ async def run_planning_graph(
             "pending_visit_facts": pending_visit_facts(
                 req, data, state.get("candidate") or skeleton
             ),
-            "validation_issues": model_context(state.get("issues", [])),
+            "validation_issues": model_context(
+                [
+                    {**issue, "issue_id": issue_reference(issue)}
+                    if issue["code"] in DECISION_ISSUE_CODES
+                    else issue
+                    for issue in state.get("issues", [])
+                ]
+            ),
             "instruction": "按本轮输出合同提交行程、结构化查询清单、关键补查需求和暂定假设。"
             "仅根据已提供证据修订；普通工具不可直接调用。查询用明确起点/终点/交通方式，"
             "资料问题关联具体用户要求。纯介绍性未知放assumptions。"
@@ -1712,7 +1750,7 @@ async def run_planning_graph(
                 "结合本轮validation_issues、route_table与planning_facts一次修订。"
                 "根据实际影响决定保留原安排、交用户核实、调时段或换站。"
                 "必去与已选优先保留；一个允许日期闭馆时，改到其他允许日期。"
-                "全部允许日期都证实闭馆才可标记替代；固定预约约束仍生效。"
+                "普通必去实在保不住时可提交明确的本次替代例外；固定预约约束仍生效。"
             )
             prompt["route_table"] = draft_route_rows(req, data, state["candidate"], maps)
             prompt["ticket_status"] = ticket_status(state["candidate"])
@@ -1720,13 +1758,23 @@ async def run_planning_graph(
                 prompt["prior_pacing_exception_proposals"] = [
                     item.model_dump(mode="json") for item in state["pacing_exception_proposals"]
                 ]
+            if state.get("required_visit_exception_proposals"):
+                prompt["prior_required_visit_exceptions"] = [
+                    item.model_dump(mode="json")
+                    for item in state["required_visit_exception_proposals"]
+                ]
         if suggestions:
             prompt["assist_suggestions"] = suggestions
+        if findings := state.get("check_findings"):
+            prompt["check_findings"] = findings
+            prompt["instruction"] += (
+                "核对检查意见，自行决定采纳、保留或请用户选择。在check_decision_reason写明决定和依据。"
+            )
         if settings.evidence_first:
             prompt["instruction"] += (
                 "程序会由站序补查缺失的实际相邻路段。"
                 "查询清单可指定交通方式或查备选线路；核对已知不足的路段，再决定时刻和站点。"
-                "路线查不到时，可以换用已核实的走法，或在抵达站填写defer_route_to_user=true留给用户核对。"
+                "路线查不到时换走法、调整时间或换站，并核实新路线。未知耗时不能视为已通过。"
             )
         # Local repairs use day replacements. When the scope is unknown, the
         # model can still return a new complete draft.
@@ -1782,6 +1830,9 @@ async def run_planning_graph(
                 {"outcome": "incomplete", "error": "模型轮次预算已用完，当前草稿未通过完整流程。"}
             )
         output = response.output
+        if findings:
+            for item in findings:
+                item["planner_decision_reason"] = output.check_decision_reason
         if isinstance(output, ScopedRevision):
             try:
                 extra = linked_revision_days(
@@ -1821,7 +1872,11 @@ async def run_planning_graph(
             candidate = output.draft
         previous = replacement_baseline or state.get("candidate") or skeleton
         candidate = carry_closed_visit_replacements(candidate, previous)
-        issues = draft_issues(candidate)
+        visit_proposals = output.required_visit_exceptions
+        issues = draft_issues(candidate, visit_proposals)
+        visit_exemptions = {
+            row["original_place_id"] for row in required_visit_rows(candidate, visit_proposals)
+        }
         decisions = {decision.suggestion_id: decision for decision in output.assist_decisions}
         for row in suggestions:
             decision = decisions.get(row["suggestion_id"])
@@ -1851,7 +1906,9 @@ async def run_planning_graph(
         update = {
             "candidate": candidate,
             "pacing_exception_proposals": output.pacing_exception_proposals,
+            "required_visit_exception_proposals": visit_proposals,
             "constraint_exceptions": [],
+            "check_findings": [],
             "user_decision_request": (
                 decision
                 if (decision := output.user_decision_request)
@@ -1881,7 +1938,9 @@ async def run_planning_graph(
                 i
                 for i in state["issues"]
                 if i.get("category") == "draft_error"
-                and i.get("code") not in {"query_failed", "route_queries_missing"}
+                and i.get("code")
+                not in {"query_failed", "route_queries_missing", "route_unavailable"}
+                and not (i.get("code") == "must_visit" and i.get("place_id") in visit_exemptions)
                 and not (eligible_pacing_issue(i) and (i["day"], i["code"]) in proposed_exceptions)
                 and not any(
                     (i.get("code"), i.get("place_id"), i.get("day"))
@@ -2043,15 +2102,143 @@ async def run_planning_graph(
             )
         return draft.model_copy(update={"stops": stops})
 
-    def draft_issues(draft):
+    def required_visit_rows(draft, proposals):
+        constrained = {place["id"] for place in data.get("constrained_places", {}).values()}
+        if data.get("booking"):
+            constrained.add(data["booking"]["id"])
+        ordinary = {
+            place["id"]: place["name"]
+            for place in data.get("must_visit", [])
+            if place["id"] not in constrained
+        }
+        visits = {stop.place_id for stop in draft.stops if stop.kind in {"activity", "booking"}}
+        alternatives = {
+            (stop.day, stop.place_id) for stop in draft.stops if stop.kind == "activity"
+        }
+        closed = confirmed_closed_replacements(req, data, draft)
+        by_origin = {}
+        for proposal in proposals:
+            original = proposal.original_place_id
+            target = proposal.replacement_place_id
+            if (
+                original in ordinary
+                and original not in visits
+                and target in maps.places
+                and (proposal.day, target) in alternatives
+            ):
+                by_origin.setdefault(original, (proposal.day, target, proposal.reason, False))
+        for (original, _), replacement in sorted(closed.items()):
+            if original in ordinary and original not in visits and replacement in maps.places:
+                day = next(day for day, target in sorted(alternatives) if target == replacement)
+                by_origin[original] = (day, replacement, "已核实原景点在可安排日期关闭。", True)
+        return [
+            {
+                "type": "required_visit",
+                "day": day,
+                "original_place_id": original,
+                "replacement_place_id": replacement,
+                "message": f"原必去景点「{ordinary[original]}」本次替换为「{maps.places[replacement]['name']}」。",
+                "reason": reason,
+                "confirmed_closure": closed,
+            }
+            for original, (day, replacement, reason, closed) in by_origin.items()
+        ]
+
+    def draft_issues(draft, proposals=()):
         closed = confirmed_closed_replacements(req, data, draft)
         return check_draft_identity(
             req,
             draft,
             known_places(),
             data["hotels"],
-            closed_replacements={original for original, _ in closed},
+            closed_replacements={original for original, _ in closed}
+            | {row["original_place_id"] for row in required_visit_rows(draft, proposals)},
         )
+
+    async def check_semantics(state, issues, visit_exceptions=(), *, check_purpose=False):
+        if checker is None:
+            return []
+        draft = state["candidate"]
+        routes = draft_route_rows(req, data, draft, maps)
+        cases = []
+
+        def add(kind, day, evidence):
+            case_id = fingerprint([kind, day, evidence])
+            if case_id not in checked_semantics:
+                cases.append(
+                    {"id": case_id, "kind": kind, "context": {"day": day, "evidence": evidence}}
+                )
+                checked_semantics.add(case_id)
+
+        requirements = req.model_dump(
+            mode="json",
+            include={"notes", "must_visit", "selected_attractions", "visit_constraints"},
+        )
+        if (decision := state.get("user_decision_request")) and decision.matches(issues):
+            issue = next(i for i in issues if issue_reference(i) == decision.issue_id)
+            add(
+                "user_pause",
+                decision.day,
+                {
+                    "issue": issue,
+                    "proposed_question": decision.model_dump(mode="json"),
+                    "requirements": requirements,
+                    "routes": [row for row in routes if row["day"] == decision.day],
+                },
+            )
+        for exception in visit_exceptions:
+            if exception["confirmed_closure"]:
+                continue
+            day = exception["day"]
+            place_ids = {exception["original_place_id"], exception["replacement_place_id"]}
+            add(
+                "must_visit_replacement",
+                day,
+                {
+                    "proposed_replacement": exception,
+                    "requirements": requirements,
+                    "routes": [row for row in routes if row["day"] == day],
+                    "facts": model_context(
+                        [f for f in data.get("planning_facts", []) if f["place_id"] in place_ids]
+                    ),
+                },
+            )
+        if check_purpose:
+            for stop in draft.stops:
+                place = maps.places.get(stop.place_id, {})
+                if stop.kind == "activity" and (
+                    stop.place_id == data["origin"]["id"]
+                    or str(place.get("type", "")).startswith("交通设施")
+                ):
+                    add(
+                        "ambiguous_place_purpose",
+                        stop.day,
+                        {
+                            "stop": stop.model_dump(mode="json"),
+                            "place": packet_context(place),
+                            "requirements": requirements,
+                        },
+                    )
+        if not cases:
+            return []
+        reports = await checker.check(cases)
+        if reports is None:
+            return []
+        by_id = {case["id"]: case for case in cases}
+        findings = []
+        for report in reports:
+            case = by_id[report.case_id]
+            row = {
+                **report.model_dump(mode="json"),
+                "kind": case["kind"],
+                "day": case["context"]["day"],
+            }
+            semantic_checks.append(row)
+            if report.assessment == "unsupported" or (
+                report.assessment == "uncertain" and report.suggestion
+            ):
+                findings.append(row)
+        return findings
 
     def researchable_needs(needs, previous_requests):
         deferred = deferred_openings(
@@ -2116,7 +2303,7 @@ async def run_planning_graph(
     async def compare_automatic_hotels(draft, phase, result):
         if not (req.pace == "relaxed" or req.max_transport_minutes is not None):
             return
-        if required_routes(draft)[0]:
+        if any(row["duration_minutes"] is None for row in draft_route_rows(req, data, draft, maps)):
             return
         # Mixed route lookup may consume a walking and a transit call.
         route_call_bound = 2 if req.transport == "mixed" else 1
@@ -2174,7 +2361,7 @@ async def run_planning_graph(
         await compare_automatic_hotels(
             skeleton, phase, {"results": results, "new_information": False}
         )
-        reported_unavailable_routes.update(unavailable_route_pairs(results))
+        data["pending_route_checks"] = sorted(unavailable_route_pairs(results))
         raw_request = None
         research_needs = []
         if skeleton.information_needs:
@@ -2196,6 +2383,7 @@ async def run_planning_graph(
         )
 
     async def collect_queries(state):
+        nonlocal check_decision_turn_used
         revision = (previous_plan or {}).get("revision_request", "")
         executor.allow_query_names(
             [
@@ -2205,7 +2393,7 @@ async def run_planning_graph(
             ]
         )
         draft = state["candidate"]
-        light_issues = draft_issues(draft)
+        light_issues = draft_issues(draft, state.get("required_visit_exception_proposals", []))
         legacy_initial_missing = (
             required_routes(draft)[0]
             if not settings.evidence_first
@@ -2284,17 +2472,10 @@ async def run_planning_graph(
                 await compare_automatic_hotels(draft, state["planning_phase"], result)
         results = result["results"]
         log = state.get("query_log", []) + results
-        if settings.evidence_first and not light_issues:
-            failed_pairs = unavailable_route_pairs(results)
-            deferred = {
-                (origin, stop.place_id)
-                for _, _, origin, _, stop in planned_legs(req, draft, data["origin"]["id"])
-                if stop.defer_route_to_user
-            }
-            pending = {tuple(pair) for pair in data.get("pending_route_checks", [])}
-            pending.update(failed_pairs & (reported_unavailable_routes | deferred))
+        pending = {tuple(pair) for pair in data.get("pending_route_checks", [])}
+        if not light_issues:
+            pending.update(unavailable_route_pairs(results))
             data["pending_route_checks"] = sorted(pending)
-            reported_unavailable_routes.update(failed_pairs)
         missing, missing_days = ([], []) if light_issues else required_routes(draft)
         issues = state["issues"] + [i for i in light_issues if i not in state["issues"]]
         comparison_after = hotel_comparisons(req, draft, data["hotels"], maps.cache)
@@ -2392,6 +2573,7 @@ async def run_planning_graph(
             or decision_days
             or state.get("information_request")
             or missing
+            or pending
         ):
             # Diagnose the current draft while evidence is in flight. The final
             # validation still checks every leg after the planner edits the draft.
@@ -2401,6 +2583,12 @@ async def run_planning_graph(
             ):
                 route = cached_route(maps.cache, origin, stop.place_id, req.transport)
                 if route is None and origin != stop.place_id:
+                    if (origin, stop.place_id) in pending:
+                        issues.append(
+                            unavailable_route_issue(
+                                day, number, maps.places[origin], maps.places[stop.place_id]
+                            )
+                        )
                     continue
                 leg_issues = leg_timing_issues(
                     day,
@@ -2449,11 +2637,23 @@ async def run_planning_graph(
             and (decision := state.get("user_decision_request"))
             and decision.matches(issues)
         ):
-            update.update(
-                outcome="needs_user_decision",
-                user_decision=decision.model_dump(mode="json"),
-                error=None,
-            )
+            findings = await check_semantics(state, issues)
+            if findings and not check_decision_turn_used:
+                check_decision_turn_used = True
+                update.update(check_findings=findings, outcome=None, error=None)
+            else:
+                update.update(
+                    outcome="needs_user_decision",
+                    user_decision=decision.model_dump(mode="json"),
+                    error=None,
+                )
+        elif (
+            not request
+            and not light_issues
+            and not update["outcome"]
+            and (issues or update["facts_updated"])
+        ):
+            update["check_findings"] = await check_semantics(state, [], check_purpose=True)
         record(update)
         await save_draft({**state, **update}, "evidence")
         return update
@@ -2665,6 +2865,7 @@ async def run_planning_graph(
         return update
 
     async def check_candidate(state: PlanningState) -> dict:
+        nonlocal check_decision_turn_used
         signature = state["candidate"].model_dump_json()
         if (
             settings.max_candidates is not None
@@ -2678,8 +2879,16 @@ async def run_planning_graph(
                 }
             )
         checked.add(signature)
-        identities = draft_issues(state["candidate"])
+        visit_proposals = state.get("required_visit_exception_proposals", [])
+        visit_exceptions = required_visit_rows(state["candidate"], visit_proposals)
+        identities = draft_issues(state["candidate"], visit_proposals)
         issues = identities or await validate(req, state["candidate"], data, maps)
+        replaced_required = {row["original_place_id"] for row in visit_exceptions}
+        issues = [
+            issue
+            for issue in issues
+            if issue["code"] != "must_visit" or issue.get("place_id") not in replaced_required
+        ]
         critical = unresolved_critical_facts(
             state["candidate"],
             data.get("critical_needs", []),
@@ -2733,12 +2942,33 @@ async def run_planning_graph(
             )
         else:
             exceptions = []
+        if not issues:
+            exceptions.extend(visit_exceptions)
+        decision = state.get("user_decision_request")
+        wants_pause = not critical and decision is not None and decision.matches(issues)
+        findings = []
+        if wants_pause or not issues:
+            findings = await check_semantics(
+                state, issues, visit_exceptions if not issues else (), check_purpose=not issues
+            )
+        if findings and not check_decision_turn_used:
+            check_decision_turn_used = True
+            return record(
+                {
+                    "issues": issues,
+                    "check_findings": findings,
+                    "evidence_revision_days": sorted({item["day"] for item in findings}),
+                    "constraint_exceptions": [],
+                    "outcome": None,
+                    "attempts": len(checked),
+                }
+            )
         outcome = None
         if not issues and assist:
-            context = assist_context(state["candidate"], state)
-            await assist.final_check(state["candidate"], context, executor)
             if assist.tasks:
-                unused = await assist.take(state["candidate"], context, executor)
+                unused = await assist.take(
+                    state["candidate"], assist_context(state["candidate"], state), executor
+                )
                 for row in unused:
                     row["status"] = "unused"
             assist.finish(state["candidate"])
@@ -2758,8 +2988,7 @@ async def run_planning_graph(
             and len(checked) >= settings.max_candidates
         ):
             outcome = "incomplete"
-        decision = state.get("user_decision_request")
-        if not critical and decision and decision.matches(issues):
+        if wants_pause:
             outcome = "needs_user_decision"
         return record(
             {
@@ -2912,7 +3141,9 @@ async def run_planning_graph(
         identity_issues = []
         if revised is not None:
             revised = carry_closed_visit_replacements(revised, original)
-            identity_issues = draft_issues(revised)
+            identity_issues = draft_issues(
+                revised, state.get("required_visit_exception_proposals", [])
+            )
             if not identity_issues:
                 replacement_baseline = revised
         trace.append(
@@ -3053,7 +3284,7 @@ async def run_planning_graph(
     def next_step(state):
         if state.get("outcome"):
             return END
-        if state["issues"]:
+        if state["issues"] or state.get("check_findings"):
             return "propose"
         return (
             "adjudicate_review"
@@ -3244,7 +3475,7 @@ async def run_plan(
                                 role: OpenAIChatModel(
                                     settings.model_for(role), provider=provider, profile=profile
                                 )
-                                for role in ("experience", "constraint")
+                                for role in ("experience", "constraint", "checker")
                             }
                             if settings.assisted_planning
                             else None
@@ -3385,6 +3616,7 @@ async def run_plan(
             "status": "ready" if result and not issues and not error else "conflict",
             "outcome": outcome,
             "constraint_exceptions": progress.get("constraint_exceptions", []) if result else [],
+            "semantic_checks": progress.get("semantic_checks", []),
             "user_decision": progress.get("user_decision")
             if outcome == "needs_user_decision"
             else None,

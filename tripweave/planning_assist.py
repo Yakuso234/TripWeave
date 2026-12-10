@@ -4,7 +4,6 @@ import asyncio
 import json
 from datetime import timedelta
 from hashlib import sha256
-from time import monotonic
 from typing import Annotated, Literal
 
 from pydantic import Field
@@ -74,13 +73,14 @@ class ConstraintReport(Contract):
 PLANNER_ASSIST_INSTRUCTIONS = """
 【按需请协助】提交骨架或草稿时可附 assist_requests。只有能说明哪项发现会改变哪项决策才调用。
 写清要检查的天、已知地点ID、问题和focus。天气、片区体验、用餐和休息交体验角色，默认用high。
-给体验角色一个能直接影响排程的决策，说明当前安排、待比较的改法或疑点、必须保留的安排，以及改动值不值得的判断标准。
+只在首稿前的骨架上请体验角色比较一个能直接影响排程的决定，说明当前安排、待比较的改法或疑点、必须保留的安排和判断标准。
 例如「第2天下午能否留在园林片区用餐以减少折返，同时保留留园和西园寺？请核对相邻衔接，再建议保留或更改。」
 只写「检查天气」「优化体验」时，先把问题具体化再派单。
 用户原话、票务、行李、交通备注与证据的一致性交约束角色。约束预检默认low，跨天行李、
 换自动酒店或多个要求联动才用high。已知路线耗时和时窗先由程序计算。优先利用正在取证的时间，
 骨架阶段只评估计划顺序、拟停留及前后依赖，分钟级证据要等带时刻草稿。续跑先保留用户确认与已有事实。
-程序自动检查首份带时刻草稿，并在交付前检查最新完整行程。需要关注具体疑点时可主动交代问题。
+程序对符合条件的首份带时刻草稿并行预检。已有排时或修订时可使用及时返回且证据仍有效的意见。
+需要关注具体疑点时可主动交代问题。
 【采纳】assist_suggestions是在现有排时或修订中一次取舍的建议。按建议ID在assist_decisions写adopt或decline及理由。
 adopt时才将对应体验改法写入草稿，且一起完成该建议涉及的站点和跨天安排。缺关键证据就保留原安排或标记待确认。
 拒绝即关闭，同站同改法等到相关事实或用户要求变化才可再议。两个提案冲突时择一或保留。
@@ -157,9 +157,8 @@ def advice_applied(advice, original, candidate):
         old = [s for s in original.stops if (s.day, s.place_id) == key]
         new = [s for s in candidate.stops if (s.day, s.place_id) == key]
         if advice["action"] == "correct_note":
-            if [getattr(s, "reason", getattr(s, "rationale", "")) for s in old] == [
-                s.reason for s in new
-            ]:
+            excerpt = advice.get("excerpt")
+            if not excerpt or any(excerpt in s.reason for s in new):
                 return False
         elif neighboring_places(original, *key) != neighboring_places(candidate, *key):
             continue
@@ -180,6 +179,7 @@ class AssistSession:
         self.models, self.settings, self.req = models, settings, req
         self.usage, self.recorder, self.trace = usage, recorder, trace
         self.tasks = {}
+        self.retired_tasks = set()
         self.seen = set()
         self.history = []
         self.originals = {}
@@ -198,6 +198,7 @@ class AssistSession:
     def launch(self, requests, snapshot, context, executor, forecast, *, stage="assist"):
         known = visit_keys(snapshot.stops)
         revision = fingerprint(snapshot.model_dump(mode="json"))
+        self.discard_stale(snapshot, context)
         for request in requests:
             scope = set(request.days)
             places = set(request.place_ids)
@@ -222,7 +223,7 @@ class AssistSession:
                     self.basis(scope, places, context),
                 )
             if key in self.seen or any(
-                active.role == request.role for active, _, _ in self.tasks.values()
+                active.role == request.role for active, _, _, _ in self.tasks.values()
             ):
                 self.trace.append(
                     {
@@ -248,7 +249,7 @@ class AssistSession:
             if key is not None:
                 self.seen.add(key)
             task = asyncio.create_task(self.run(request, context, executor, forecast, stage))
-            self.tasks[task] = request, revision, stage
+            self.tasks[task] = request, snapshot, stage, self.known_evidence(request, context)
             self.trace.append(
                 {
                     "event": "assist_start",
@@ -258,6 +259,66 @@ class AssistSession:
                     "snapshot": revision,
                     "days": sorted(scope),
                     "focus": request.focus,
+                }
+            )
+
+    @staticmethod
+    def known_evidence(request, context):
+        """Track verified evidence already in scope when a request starts."""
+        days, places = set(request.days), set(request.place_ids)
+        evidence = context.get("evidence", {})
+        dependencies = {
+            (ref, fingerprint(row))
+            for ref, row in evidence.items()
+            if ref.startswith(("fact-", "route-"))
+            and row.get("day") in days
+            and (
+                row.get("place_id") in places
+                and row.get("status") == "found"
+                or places.intersection((row.get("origin_id"), row.get("destination_id")))
+                and row.get("duration_minutes") is not None
+            )
+        }
+        for day in context.get("weather", {}).get("days", []):
+            if day.get("day") in days:
+                dependencies.add(("weather", fingerprint(day)))
+        if "requirements" in evidence:
+            dependencies.add(("requirements", fingerprint(evidence["requirements"])))
+        for hotel, rows in evidence.get("hotels", {}).items():
+            for row in rows:
+                if row["day"] in days and places.intersection(
+                    (row["origin_id"], row["destination_id"])
+                ):
+                    dependencies.add((hotel, fingerprint(row)))
+        return dependencies
+
+    def discard_stale(self, snapshot, context):
+        def scope(draft, days):
+            return (
+                type(draft),
+                draft.hotel_id,
+                [stop for stop in draft.stops if stop.day in days],
+            )
+
+        for task, (request, base, stage, evidence) in list(self.tasks.items()):
+            if scope(base, request.days) != scope(snapshot, request.days):
+                reason = "stale_snapshot"
+            elif not evidence <= self.known_evidence(request, context):
+                reason = "evidence_changed"
+            else:
+                continue
+            self.tasks.pop(task)
+            if not task.done():
+                task.cancel()
+            self.retired_tasks.add(task)
+            self.trace.append(
+                {
+                    "event": "assist_rejected",
+                    "role": request.role,
+                    "stage": stage,
+                    "snapshot": fingerprint(base.model_dump(mode="json")),
+                    "current_snapshot": fingerprint(snapshot.model_dump(mode="json")),
+                    "reason": reason,
                 }
             )
 
@@ -368,8 +429,6 @@ class AssistSession:
         automatic = stage != "assist"
         if automatic:
             instructions += AUTOMATIC_CONSTRAINT_INSTRUCTIONS
-            if stage == "final_precheck":
-                instructions += "这是交付前的独立全程复查。即使时刻与首稿相同，也重新检查每一天。"
         agent = Agent(
             self.models[request.role],
             instructions=REQUIREMENT_POLICY + instructions,
@@ -384,7 +443,7 @@ class AssistSession:
             retries=0,
         )
         limit = self.settings.max_requests
-        if limit is not None and stage != "final_precheck":
+        if limit is not None:
             limit -= 1
         prompt = {
             key: value
@@ -404,48 +463,15 @@ class AssistSession:
             )
         return response.output, evidence
 
-    def remaining_time(self):
-        limit = self.settings.run_timeout
-        if limit is None:
-            return None
-        return max(0.0, limit - (monotonic() - self.recorder.started))
-
-    async def take(self, snapshot, context, executor, *, wait_for_initial=False):
+    async def take(self, snapshot, context, executor):
         revision = fingerprint(snapshot.model_dump(mode="json"))
-        if wait_for_initial:
-            initial = [
-                task
-                for task, (_, base, stage) in self.tasks.items()
-                if stage == "initial_precheck" and base == revision and not task.done()
-            ]
-            if initial:
-                await asyncio.wait(initial, timeout=self.remaining_time())
+        self.discard_stale(snapshot, context)
         ready = []
-        for task, (request, base, stage) in list(self.tasks.items()):
+        for task, (request, base, stage, _) in list(self.tasks.items()):
             if not task.done():
-                task.cancel()
-                self.trace.append(
-                    {
-                        "event": "assist_expired",
-                        "role": request.role,
-                        "snapshot": base,
-                        "stage": stage,
-                    }
-                )
                 continue
+            self.tasks.pop(task)
             if task.cancelled():
-                continue
-            if base != revision:
-                self.trace.append(
-                    {
-                        "event": "assist_rejected",
-                        "role": request.role,
-                        "stage": stage,
-                        "snapshot": base,
-                        "current_snapshot": revision,
-                        "reason": "stale_snapshot",
-                    }
-                )
                 continue
             try:
                 report, evidence = task.result()
@@ -459,6 +485,11 @@ class AssistSession:
                     }
                 )
                 continue
+            if "draft" in context["evidence"] and evidence.get("draft") == fingerprint(
+                base.model_dump(mode="json")
+            ):
+                # Only unrelated parts of the draft can differ after the scope check.
+                evidence = {**evidence, "draft": context["evidence"]["draft"]}
             advice = (
                 report.suggestions
                 if isinstance(report, ConstraintReport)
@@ -488,66 +519,7 @@ class AssistSession:
                 if row:
                     row["stage"] = stage
                     ready.append(row)
-        await self.close()
         return ready
-
-    async def final_check(self, snapshot, context, executor):
-        stage = "final_precheck"
-        request = self.full_constraint_request(snapshot, "逐天检查交付前的最新完整行程。")
-        revision = fingerprint(snapshot.model_dump(mode="json"))
-        remaining = self.remaining_time()
-        limit = self.settings.max_requests
-        if (remaining is not None and remaining <= 0) or (
-            limit is not None and len(self.recorder.calls) >= limit
-        ):
-            self.trace.append(
-                {
-                    "event": "assist_skipped",
-                    "stage": stage,
-                    "role": "constraint",
-                    "reason": "budget",
-                }
-            )
-            return
-        self.trace.append(
-            {
-                "event": "assist_start",
-                "stage": stage,
-                "role": "constraint",
-                "effort": request.effort,
-                "snapshot": revision,
-                "days": request.days,
-                "focus": request.focus,
-            }
-        )
-        try:
-            async with asyncio.timeout(remaining):
-                report, evidence = await self.run(request, context, executor, None, stage)
-        except (AgentRunError, MapError, TimeoutError) as exc:
-            self.trace.append(
-                {
-                    "event": "assist_unavailable",
-                    "stage": stage,
-                    "role": "constraint",
-                    "error": type(exc).__name__,
-                }
-            )
-            return
-        for advice in report.suggestions:
-            row = self.validate(
-                advice, request, snapshot, context, executor, evidence, revision, stage=stage
-            )
-            if row:
-                row.update(stage=stage, status="final_observation")
-        self.trace.append(
-            {
-                "event": "assist_complete",
-                "stage": stage,
-                "role": "constraint",
-                "suggestions": len(report.suggestions),
-                "detail": report.reason,
-            }
-        )
 
     def validate(
         self, advice, request, snapshot, context, executor, evidence, revision, *, stage="assist"
@@ -601,10 +573,7 @@ class AssistSession:
             )
         ):
             return reject("note_excerpt_not_matched")
-        key_parts = [request.role, advice.action, sorted(old), sorted(new)]
-        if stage == "final_precheck":
-            key_parts += ["final_precheck", advice.excerpt or advice.change]
-        key = fingerprint(key_parts)
+        key = fingerprint([request.role, advice.action, sorted(old), sorted(new)])
         basis = self.basis({day for day, _ in old | new}, {pid for _, pid in old | new}, context)
         if any(row["suggestion_id"] == key and row["basis"] == basis for row in self.history):
             return reject("duplicate_suggestion")
@@ -628,10 +597,19 @@ class AssistSession:
                 row["applied_to_final"] = advice_applied(row, source, candidate)
 
     async def close(self):
-        tasks = list(self.tasks)
-        self.tasks.clear()
-        for task in tasks:
+        tasks = [*self.retired_tasks, *self.tasks]
+        for task, (request, base, stage, _) in self.tasks.items():
             if not task.done():
                 task.cancel()
+                self.trace.append(
+                    {
+                        "event": "assist_expired",
+                        "role": request.role,
+                        "snapshot": fingerprint(base.model_dump(mode="json")),
+                        "stage": stage,
+                    }
+                )
+        self.tasks.clear()
+        self.retired_tasks.clear()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)

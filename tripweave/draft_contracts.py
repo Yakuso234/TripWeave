@@ -6,7 +6,9 @@ history and execution budgets belong to the caller's current planning run.
 """
 
 from collections.abc import Iterable, Mapping
-from typing import Annotated, Literal
+from hashlib import sha256
+from json import dumps
+from typing import Annotated, Literal, get_args
 from unicodedata import normalize
 
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError, model_validator
@@ -72,18 +74,55 @@ class PacingExceptionProposal(Contract):
     reason: Reason
 
 
+class RequiredVisitExceptionProposal(Contract):
+    original_place_id: PlaceId
+    replacement_place_id: PlaceId
+    day: int = Field(ge=1, le=7)
+    reason: Reason
+
+
+DecisionIssueCode = Literal[
+    "connection",
+    "route_unavailable",
+    "transfer_duration",
+    "visit_constraint",
+    "reported_opening_window",
+    "max_attractions",
+    "max_sightseeing_minutes",
+    "max_sightseeing_ratio",
+    "max_transport_minutes",
+]
+DECISION_ISSUE_CODES = frozenset(get_args(DecisionIssueCode))
+
+
+def issue_reference(issue: dict) -> str:
+    location = {
+        key: issue[key]
+        for key in (
+            "code",
+            "day",
+            "stop_number",
+            "place_id",
+            "constraint_id",
+            "origin_id",
+            "destination_id",
+            "departure_time",
+            "scheduled_start",
+            "scheduled_arrival",
+            "travel_minutes",
+            "shortfall_minutes",
+            "actual",
+            "limit",
+        )
+        if key in issue
+    }
+    return sha256(dumps(location, sort_keys=True).encode()).hexdigest()[:20]
+
+
 class UserDecisionRequest(Contract):
     day: int = Field(ge=1, le=7)
-    issue_code: Literal[
-        "connection",
-        "transfer_duration",
-        "visit_constraint",
-        "reported_opening_window",
-        "max_attractions",
-        "max_sightseeing_minutes",
-        "max_sightseeing_ratio",
-        "max_transport_minutes",
-    ]
+    issue_id: str = Field(pattern=r"^[a-f0-9]{20}$")
+    issue_code: DecisionIssueCode
     question: Reason
     options: list[Reason] = Field(min_length=2, max_length=3)
 
@@ -92,6 +131,7 @@ class UserDecisionRequest(Contract):
             issue.get("category") == "draft_error"
             and issue.get("day") == self.day
             and issue.get("code") == self.issue_code
+            and issue_reference(issue) == self.issue_id
             for issue in issues
         )
 
@@ -127,7 +167,13 @@ class EvidenceRequests(Contract):
     pacing_exception_proposals: list[PacingExceptionProposal] = Field(
         default_factory=list, max_length=28, description="本稿需由用户接受的逐日节奏上限例外"
     )
+    required_visit_exceptions: list[RequiredVisitExceptionProposal] = Field(
+        default_factory=list, max_length=5
+    )
     user_decision_request: UserDecisionRequest | None = None
+    check_decision_reason: Reason | None = Field(
+        default=None, description="收到 check_findings 后说明采纳、保留或暂缓的理由"
+    )
 
 
 class DraftProposal(EvidenceRequests):

@@ -109,6 +109,47 @@ test('a checked cap exception is marked on its day and explicitly accepted', asy
   assert.match(h.itinerary(), /本次已接受的上限例外/);
 });
 
+test('a required visit exception names its replacement and follows the explicit acceptance flow', async () => {
+  const h = harness(), plan = h.S.candidate;
+  const replacement = plan.places[0];
+  plan.places.push({id:'original',name:'原必去展馆'});
+  plan.must_visit_ids = ['original'];
+  plan.constraint_exceptions = [
+    {day:2,type:'required_visit',original_place_id:'original',replacement_place_id:replacement.id,
+      message:'原展馆本次替换为备选展馆',reason:'原展馆活动取消 <需核对>'},
+    {day:1,message:'交通超限',reason:'保留预约'},
+  ];
+  const daily = () => h.itinerary().split('id="daily-plan-heading"')[1].split('规划依据与检查记录')[0];
+  assert.match(h.itinerary(), /可用候选 · 有行程例外/);
+  assert.match(h.itinerary(), /原必去展馆 · 第 2 天 · 本次替换为 真实查询名称的模拟值/);
+  assert.match(daily(), /本次行程需接受的上限例外/);
+  assert.doesNotMatch(daily(), /原展馆本次替换/);
+  h.S.day = 2;
+  assert.match(daily(), /第 2 天 · 必去景点例外/);
+  assert.match(daily(), /活动取消 &lt;需核对&gt;/);
+  assert.doesNotMatch(daily(), /交通超限/);
+  let sent;
+  h.context.fetch = async (url, options) => {
+    assert.match(url, /candidates\/candidate-1\/accept$/);
+    sent = JSON.parse(options.body);
+    return {ok:true, json:async () => ({...h.S.trip, accepted_version:1, accepted_plan:plan})};
+  };
+  await h.actions.accept();
+  assert.deepEqual(sent, {confirm_exceptions:true});
+  assert.match(daily(), /本次已接受的必去景点例外/);
+});
+
+test('a station used for gathering or waiting is displayed as transit', () => {
+  const h = harness(), plan = h.S.candidate;
+  plan.places[0].name = '苏州站 <北广场>';
+  plan.itinerary.stops[0].kind = 'transit';
+  plan.itinerary.stops[0].reason = '出站后集合';
+  const html = h.itinerary();
+  assert.match(html, /集合／候车 · 苏州站 &lt;北广场&gt;/);
+  assert.match(html, /出站后集合/);
+  assert.doesNotMatch(html, /城市体验/);
+});
+
 test('plan display and JSON export keep the original city, date and party size', async () => {
   const h = harness();
   h.changeDraft('city', '杭州');
@@ -1286,12 +1327,40 @@ test('assisted planning shows decisions without imposing the historical review g
   h.S.candidate.assist_suggestions=[
     {role:'experience',status:'adopted',applied_to_final:true,change:'改到同区展馆'},
     {role:'constraint',status:'declined',change:'修改交通说明',decision_reason:'路线表已有依据'},
+    {role:'constraint',status:'final_observation',change:'保留历史的交付前观察'},
   ];
   h.S.candidate.usage_observation.model_calls[1].role='constraint';
   const html=h.itinerary();
   assert.match(html,/查看体验与约束建议/);
   assert.match(html,/体验 · 已采纳/);
   assert.match(html,/约束预检 · 已拒绝/);
+  assert.match(html,/约束预检 · 交付前复查/);
   assert.doesNotMatch(html,/行程校验与协商/);
   assert.equal(h.canAccept(),true);
+});
+
+test('semantic check reports show evidence and planner decisions independently of suggestions', () => {
+  const h=harness();observedCalls(h);
+  h.S.candidate.planning_protocol='evidence_first';
+  h.S.candidate.semantic_checks=[{case_id:'case-wait',kind:'ambiguous_place_purpose',
+    assessment:'supported',reason:'该站用于候车 <已核对>',suggestion:null,
+    evidence_refs:['stop:1'],planner_decision_reason:'保留集合地点'}];
+  const observation=h.S.candidate.usage_observation;
+  observation.budget.checker_max_output_tokens=1900;
+  observation.model_calls[1]={...observation.model_calls[1],role:'checker',max_output_tokens:1900};
+  h.S.config.planning_budget={...observation.budget,assisted_planning:true,checker_max_output_tokens:2500};
+  const html=h.itinerary();
+  assert.match(html,/查看独立检查记录/);
+  assert.match(html,/站点用途 · 有依据/);
+  assert.match(html,/该站用于候车 &lt;已核对&gt;/);
+  assert.match(html,/排程决定 保留集合地点/);
+  assert.match(html,/证据 stop:1/);
+  assert.match(html,/2 · 检查/);
+  assert.match(html,/检查 1,900 tokens/);
+  assert.doesNotMatch(html,/查看体验与约束建议|2,500/);
+  assert.equal(h.canAccept(),true);
+  h.S.page='settings';h.render();
+  const settings=h.elements.get('app').innerHTML;
+  assert.match(settings,/排程、研究、体验和检查共享/);
+  assert.match(settings,/检查 2500 tokens/);
 });

@@ -20,6 +20,7 @@ ROUTE_STOPS_RULE = (
     "在正式站表按顺序安排luggage_dropoff和同地点的luggage_pickup。入住和退房不会自动改变行李状态。"
     "行李还在寄存时，次日无需再寄存；若入住时拿进房间，须在当天写出取回，次日退房后才可再次寄存。"
     "提交前跨天核对每次寄存都有取回。明确离城时，先取行李，再把已知车站或机场作为最后的departure站并留出站内时间。"
+    "出站集合、候车、换乘等实际占时的站点填transit，仍要排时序和衔接；activity只用于真正游玩的站点。"
 )
 
 WEATHER_RULES = """
@@ -38,7 +39,7 @@ TIMING_RULES = (
 
 FIRST_DRAFT_INSTRUCTIONS = """你是旅行规划Agent。本阶段只提出一份供证据核验的完整初稿，不执行预约、订房或支付。
 【完成标准】先确定每天景点组合、顺序、拟定时段、正餐和住宿收尾；旅行的每一天都要有安排，用餐或住宿也可单独构成当天安排。输出draft_proposal的完整draft、query_requests、information_needs、assumptions。不是空泛大纲，也不是已经核验的最终方案。说明简短，只解释关键取舍和未知；完成上述内容后提交，不为软目标的小幅偏离反复优化。
-【已知硬要求】只引用已知地点ID，day为1至旅行天数；保留must_visit和selected_attractions为activity/booking。visit_constraints任选一个窗口完整停留且满足min_duration_minutes；fixed=true精确按唯一窗口排booking。原booking保留地点、day/start/end和类型，不冒称新增预约。手选酒店不可换；连续住宿hotel_nights晚，过夜日末站为所选hotel_id且kind=hotel，备注「过夜当天返回酒店」；次日从酒店，其余日从origin出发。
+【已知硬要求】只引用已知地点ID，day为1至旅行天数；优先保留must_visit和selected_attractions为activity/booking，确需替代按例外规则填写。visit_constraints任选一个窗口完整停留且满足min_duration_minutes；fixed=true精确按唯一窗口排booking。原booking保留地点、day/start/end和类型，不冒称新增预约。手选酒店不可换；连续住宿hotel_nights晚，过夜日末站为所选hotel_id且kind=hotel，备注「过夜当天返回酒店」；次日从酒店，其余日从origin出发。
 【拟定时间】采用已有路线和开放证据。缺路线时可暂估，用origin_id、destination_id、transport和reason提交route查询，把暂估写入assumptions。mixed可查询walking。用户选择walking时只查步行。
 {timing_rules}【节奏与餐饮】每天同一景点分段参观只算1个，游玩时长全部累计；同experience_group视为同内容，用户明确多次预约除外。游玩占比分母固定为requirements.end_time-start_time；交通、meal、hotel、纯休息不计游玩。max_*默认软目标，按用户体验权衡，不必首稿逐项优化到目标值；strict_preferences锁定项仍遵守。跨午晚餐留正餐时间；可用已知景点/起点/酒店作附近自选用餐区域锚点，明确具体餐厅及供餐待核实，同ID也留找店步行时间，不能称景点自身供餐；需具体餐厅再列nearby_restaurants。
 【轻松行程】用户希望轻松或少赶路时，先围绕必去景点和固定时段安排同片区活动，优先就近用餐；可少排可选景点，不必填满每天。长途、换乘多或有入场截止的路段优先留机动时间，并保留用户明确需要的休息。
@@ -86,9 +87,9 @@ SCOPED_REVISION_OUTPUT = (
 
 REVISION_INSTRUCTIONS = """你是旅行规划Agent，按本次需求和已获取证据提出方案，不执行预约、订房、支付或其他副作用。
 {output_contract}结合全程安排防止跨天冲突。手选酒店不得替换。
-【身份与固定安排】仅引用本次已知地点ID；每站day为1至旅行天数。must_visit、selected_attractions中的地点须作为activity或booking保留。visit_constraints是明确锁定的必去窗口：任选其中一个window完整停留且不少于min_duration_minutes；fixed=true精确按唯一窗口排booking。
+【身份与固定安排】仅引用本次已知地点ID；每站day为1至旅行天数。must_visit、selected_attractions中的地点优先作为activity或booking保留，确需替代按例外规则填写。visit_constraints是明确锁定的必去窗口：任选其中一个window完整停留且不少于min_duration_minutes；fixed=true精确按唯一窗口排booking。
 booking存在时保留booking.id、booking_day/start/end和booking类型，不新增或冒称已预约。保留手选酒店；从第1天连续住宿hotel_nights晚，过夜日最后一站为所选hotel_id、kind=hotel，备注「过夜当天返回酒店」。次日从酒店出发，其余天从origin出发。
-【节奏计量】max_*字段是目标，锁定规则见前述需求分类。景点数为每天不同activity/booking地点数，同一地点上午、下午、晚上分段仍计1个，实际游玩分钟全部累计；已知experience_group的不同ID算同一内容，避免重复安排，用户明确多次预约除外。保留所有旅行日期，每天可以只有用餐或住宿，用户必去景点不可遗漏。
+【节奏计量】max_*字段是目标，锁定规则见前述需求分类。景点数为每天不同activity/booking地点数，同一地点上午、下午、晚上分段仍计1个，实际游玩分钟全部累计；已知experience_group的不同ID算同一内容，避免重复安排，用户明确多次预约除外。保留所有旅行日期，每天可以只有用餐或住宿。
 max_sightseeing_minutes累计各参观体验的end-start；max_sightseeing_ratio分子为该分钟数，分母固定为原始requirements.end_time-start_time，不能通过增加留白或改变作息放大分母。meal、hotel、纯休息和交通不计景点/游玩时长。max_transport_minutes累计首段、中间段及过夜回酒店的地图耗时，不含缓冲与休息。
 {timing_rules}交通不足或休息冲突必须修正，首段也要核对。时间未锁定时可调整每日出发和结束，并在summary说明，保留明确预约和截止要求。
 新路线在query_requests提交route的origin_id/destination_id/transport/reason，由程序查询后修订；mixed允许单段walking，walking不允许擅自改mixed；不要凭空假定交通可行。地图需20分钟时可预留总30分钟（额外10分钟），需60分钟可总80分钟（额外20分钟）；按换乘、入口及用户节奏决定缓冲，预约前留足。
@@ -110,12 +111,15 @@ REVIEW_RESPONSE_INSTRUCTIONS = """使用respond_to_review输出合同逐项修�
 CONFLICT_RULES = """
 【硬要求冲突与用户取舍】
 先根据已查路线和时窗尝试同时满足要求。若可通过调整可选点、片区或时段解决，正常提交，保留必去、预约和必要休息。
-若只有已锁定的逐日节奏上限无法合理满足，且已查交通、营业与预约支持当前安排，保留可执行草稿。按天和limit_field填写
+若已锁定的逐日节奏上限无法合理满足，且已查交通、营业与预约支持当前安排，保留可执行草稿。按天和limit_field填写
 pacing_exception_proposals，用reason说明保留的具体安排、为什么值得超出、要守住上限须放弃或改变什么。
 程序重算实际值和上限，用户在页面决定是否接受本次例外。每份草稿列出仍需要的例外；正常满足时留空。
-只有在结合证据尝试调整后，仍缺少用户对两个具体要求的取舍才暂停。对照validation_issues的day和code填写
+普通必去实在保不住时，给能走通的替代方案。在required_visit_exceptions填写原景点ID、替代景点ID、替代落在哪天及具体取舍，
+替代景点须作为activity排进当天。用户接受时确认本次例外。固定预约、锁定的景点窗口和手选住宿仍须满足。
+只有在结合证据尝试调整后，仍缺少用户对两个具体要求的取舍才暂停。对照validation_issues的issue_id、day和code填写
 user_decision_request，问题写清冲突的安排、各选项会改变什么。保留草稿供核对。先修复能修复的草稿错误，
 普通资料待确认沿用既有流程。不能用例外掩盖赶不上预约、真实时段冲突或交通衔接不足。
+收到check_findings时核对检查Agent的具体理由，自行决定是否修订、继续或提请用户选择，并用check_decision_reason说明。
 """
 
 

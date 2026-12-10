@@ -4,6 +4,7 @@ import asyncio
 import json
 from copy import deepcopy
 from types import SimpleNamespace
+from uuid import uuid4
 
 import httpx2
 import pytest
@@ -12,10 +13,18 @@ from test_evidence_first_workflow import skeleton_for
 from test_planning_workflow import itinerary, map_response, requirements, tool_names
 from test_real_planner import configured, poi
 
-from tripweave.draft_contracts import SkeletonProposal
-from tripweave.planning_assist import Advice, AssistRequest, AssistSession
+from tripweave.domain import Itinerary
+from tripweave.draft_contracts import SkeletonProposal, UserDecisionRequest, issue_reference
+from tripweave.planning_assist import (
+    Advice,
+    AdviceReport,
+    AssistRequest,
+    AssistSession,
+    advice_applied,
+)
 from tripweave.real_planner import run_plan
 from tripweave.settings import Settings
+from tripweave.storage import Store, StoreError
 
 
 def task(role="experience", effort=None, focus="weather"):
@@ -45,19 +54,42 @@ async def test_pacing_exceptions_and_user_decisions_in_assisted_graph(case):
         body = json.loads(request.content)
         if "constraint_advice" in tool_names(body):
             return reply("constraint_advice", {"reason": "无额外意见", "suggestion": None})
-        for stage in ("initial_precheck", "final_precheck"):
-            if stage in tool_names(body):
-                return reply(stage, {"reason": "已核对", "suggestions": []})
+        if "initial_precheck" in tool_names(body):
+            return reply("initial_precheck", {"reason": "已核对", "suggestions": []})
         prompt = json.loads(body["messages"][-1]["content"])
+        if "semantic_check_report" in tool_names(body):
+            [item] = prompt["cases"]
+            assert item["kind"] == "user_pause"
+            return reply(
+                "semantic_check_report",
+                {
+                    "reports": [
+                        {
+                            "case_id": item["id"],
+                            "assessment": "supported",
+                            "reason": "交通上限和原站点需由用户取舍",
+                            "evidence_refs": ["issue"],
+                        }
+                    ]
+                },
+            )
         planner_calls.append(prompt)
         output = phase_packet(prompt, draft)
         if case != "user_decision":
             output["pacing_exception_proposals"] = [
                 {"day": 1, "limit_field": "max_transport_minutes", "reason": "保留用户选择的站点"}
             ]
-        elif any(issue["code"] == "max_transport_minutes" for issue in prompt["validation_issues"]):
+        elif locked_issue := next(
+            (
+                issue
+                for issue in prompt["validation_issues"]
+                if issue["code"] == "max_transport_minutes"
+            ),
+            None,
+        ):
             output["user_decision_request"] = {
                 "day": 1,
+                "issue_id": locked_issue["issue_id"],
                 "issue_code": "max_transport_minutes",
                 "question": "是否允许第1天增加交通时间？",
                 "options": ["保留原站点并提高交通限额", "保留上限并改选附近景点"],
@@ -84,10 +116,192 @@ async def test_pacing_exceptions_and_user_decisions_in_assisted_graph(case):
         assert result["outcome"] == "needs_user_decision"
         assert result["draft"]["stops"] and result["itinerary"] is None
         assert result["user_decision"]["issue_code"] == "max_transport_minutes"
+        assert result["semantic_checks"][0]["kind"] == "user_pause"
         assert any(
             issue["code"] == "max_transport_minutes"
             for issue in planner_calls[-1]["validation_issues"]
         )
+
+
+@pytest.mark.parametrize("restore_required", [True, False])
+async def test_checker_opinion_goes_to_planner_and_replacement_needs_confirmation(
+    tmp_path, restore_required
+):
+    original = itinerary()
+    fallback = deepcopy(original)
+    fallback["stops"][0]["place_id"] = "p1"
+    proposal = {
+        "original_place_id": "p0",
+        "replacement_place_id": "p1",
+        "day": 1,
+        "reason": "用户要求的第一站暂时无法按当前行程保留。",
+    }
+    checks, decisions = [], []
+
+    def provider(request):
+        if request.url.host != "api.deepseek.com":
+            return map_response(request)
+        body = json.loads(request.content)
+        (tool,) = tool_names(body)
+        prompt = json.loads(body["messages"][-1]["content"])
+        if tool == "initial_precheck":
+            return reply(tool, {"reason": "预检完成", "suggestions": []})
+        if tool == "semantic_check_report":
+            [case] = prompt["cases"]
+            checks.append(case["kind"])
+            assert case["context"]["evidence"]["proposed_replacement"]["original_place_id"] == "p0"
+            return reply(
+                tool,
+                {
+                    "reports": [
+                        {
+                            "case_id": case["id"],
+                            "assessment": "unsupported",
+                            "reason": "尚有保留原站的可能",
+                            "suggestion": "用已查路线尝试保留原站。",
+                            "evidence_refs": ["proposed_replacement", "routes"],
+                        }
+                    ]
+                },
+            )
+        assert tool == "draft_proposal"
+        findings = prompt.get("check_findings")
+        chosen = original if findings and restore_required else fallback
+        output = phase_packet(prompt, chosen)
+        if chosen is fallback:
+            output["required_visit_exceptions"] = [proposal]
+        if findings:
+            decisions.append(findings[0]["assessment"])
+            output["check_decision_reason"] = "由排程根据试排结果决定"
+        return reply(tool, output)
+
+    req = requirements(selected_attractions=[{"id": "p0", "name": "接口景点0"}])
+    result = await run_plan(
+        req,
+        "deepseek",
+        configured().model_copy(update={"assisted_planning": True, "evidence_first": False}),
+        transport=httpx2.MockTransport(provider),
+    )
+    assert result["outcome"] == "ready", (result["error"], result["issues"])
+    assert checks == ["must_visit_replacement"] and decisions == ["unsupported"]
+    assert result["semantic_checks"][0]["planner_decision_reason"] == "由排程根据试排结果决定"
+    if restore_required:
+        assert result["constraint_exceptions"] == []
+        assert result["itinerary"] == original
+    else:
+        [exception] = result["constraint_exceptions"]
+        assert exception["type"] == "required_visit" and exception["replacement_place_id"] == "p1"
+        store = Store(str(tmp_path / "visit-exception.db"))
+        try:
+            store.initialize()
+            trip = store.create_trip(req.model_dump(mode="json"))
+            candidate = store.add_candidate(
+                {
+                    **result,
+                    "id": uuid4().hex,
+                    "trip_id": trip["id"],
+                    "mode": "deepseek",
+                    "requirements_revision": trip["requirements_revision"],
+                    "base_version": trip["accepted_version"],
+                }
+            )
+            with pytest.raises(StoreError, match="确认接受"):
+                store.accept_candidate(trip["id"], candidate["id"])
+            accepted = store.accept_candidate(trip["id"], candidate["id"], confirm_exceptions=True)
+            assert accepted["accepted_plan"]["id"] == candidate["id"]
+            assert accepted["requirements"]["selected_attractions"][0]["id"] == "p0"
+        finally:
+            store.dispose()
+
+
+def test_pause_request_is_bound_to_the_current_leg_and_shortfall():
+    leg = {
+        "category": "draft_error",
+        "code": "connection",
+        "day": 2,
+        "stop_number": 3,
+        "origin_id": "h",
+        "destination_id": "p0",
+        "shortfall_minutes": 15,
+    }
+    decision = UserDecisionRequest(
+        day=2,
+        issue_id=issue_reference(leg),
+        issue_code="connection",
+        question="是否改入场时间？",
+        options=["提前出发", "改入场时间"],
+    )
+    assert decision.matches([leg])
+    assert not decision.matches([{**leg, "origin_id": "p1", "destination_id": "p2"}])
+    assert not decision.matches([{**leg, "shortfall_minutes": 4}])
+
+
+async def test_checker_flags_station_activity_and_planner_can_reclassify_it():
+    draft = itinerary()
+    draft["stops"].insert(
+        0,
+        {
+            **draft["stops"][0],
+            "place_id": "o",
+            "start_time": "09:00",
+            "end_time": "09:20",
+            "reason": "在出站口集合",
+        },
+    )
+    revised = deepcopy(draft)
+    revised["stops"][0]["kind"] = "transit"
+
+    def provider(request):
+        if request.url.host != "api.deepseek.com":
+            return map_response(request)
+        body = json.loads(request.content)
+        (tool,) = tool_names(body)
+        prompt = json.loads(body["messages"][-1]["content"])
+        if tool == "initial_precheck":
+            return reply(tool, {"reason": "预检完成", "suggestions": []})
+        if tool == "semantic_check_report":
+            [case] = prompt["cases"]
+            assert case["kind"] == "ambiguous_place_purpose"
+            return reply(
+                tool,
+                {
+                    "reports": [
+                        {
+                            "case_id": case["id"],
+                            "assessment": "unsupported",
+                            "reason": "集合没有参观内容",
+                            "suggestion": "将首站改为集合或换乘。",
+                            "evidence_refs": ["stop"],
+                        }
+                    ]
+                },
+            )
+        assert tool == "draft_proposal"
+        if prompt.get("check_findings"):
+            return reply(
+                tool,
+                phase_packet(prompt, revised)
+                | {
+                    "check_decision_reason": "同意将集合单独计时",
+                },
+            )
+        return reply(tool, phase_packet(prompt, draft))
+
+    result = await run_plan(
+        requirements(),
+        "deepseek",
+        configured().model_copy(update={"assisted_planning": True, "evidence_first": False}),
+        transport=httpx2.MockTransport(provider),
+    )
+    assert result["outcome"] == "ready", (result["error"], result["issues"])
+    assert result["itinerary"] == revised
+    metrics = result["daily_metrics"][0]
+    assert (
+        metrics["attraction_count"],
+        metrics["sightseeing_minutes"],
+        metrics["transport_minutes"],
+    ) == (1, 60, 5)
+    assert len(result["semantic_checks"]) == 1
 
 
 @pytest.mark.parametrize("decision", ["adopt", "decline"])
@@ -174,11 +388,10 @@ async def test_advisors_overlap_route_queries_and_planner_decides_once(decision,
             assert body["reasoning_effort"] == "high" and body["model"] == "deepseek-v4-pro"
             await asyncio.wait_for(route_window.wait(), 1)
             return reply("constraint_advice", {"reason": "无跨天行李依赖"})
-        if names in ({"initial_precheck"}, {"final_precheck"}):
-            tool = next(iter(names))
-            phases.append(tool)
+        if names == {"initial_precheck"}:
+            phases.append("initial_precheck")
             assert body["reasoning_effort"] == "low"
-            return reply(tool, {"reason": "未发现问题", "suggestions": []})
+            return reply("initial_precheck", {"reason": "未发现问题", "suggestions": []})
         assert names == {"draft_proposal"}
         phases.append("timed")
         prompt = json.loads(body["messages"][-1]["content"])
@@ -213,14 +426,13 @@ async def test_advisors_overlap_route_queries_and_planner_decides_once(decision,
         requirements(), "deepseek", settings, transport=httpx2.MockTransport(provider)
     )
     assert result["outcome"] == "ready", (result["error"], result["issues"], result["trace"])
-    assert sorted(phases) == [
+    assert sorted(phase for phase in phases if phase != "initial_precheck") == [
         "constraint",
         "experience",
-        "final_precheck",
-        "initial_precheck",
         "skeleton",
         "timed",
     ]
+    assert phases.count("initial_precheck") <= 1
     assert result["review"] is None
     assert result["itinerary"] == (revised if decision == "adopt" else original)
     (suggestion,) = result["assist_suggestions"]
@@ -252,10 +464,9 @@ async def test_late_advice_does_not_create_an_extra_request_or_delay_delivery():
                 await asyncio.Event().wait()
             finally:
                 advisor_cancelled.set()
-        if names in ({"initial_precheck"}, {"final_precheck"}):
-            tool = next(iter(names))
-            calls.append(tool)
-            return reply(tool, {"reason": "未发现问题", "suggestions": []})
+        if names == {"initial_precheck"}:
+            calls.append("initial_precheck")
+            return reply("initial_precheck", {"reason": "未发现问题", "suggestions": []})
         assert names == {"draft_proposal"}
         calls.append("draft")
         prompt = json.loads(body["messages"][-1]["content"])
@@ -273,8 +484,12 @@ async def test_late_advice_does_not_create_an_extra_request_or_delay_delivery():
         calls,
     )
     assert advisor_cancelled.is_set() and calls[:3] == ["skeleton", "experience", "draft"]
-    assert sorted(calls[3:]) == ["final_precheck", "initial_precheck"]
-    assert any(event["event"] == "assist_expired" for event in result["trace"])
+    assert calls[3:] in ([], ["initial_precheck"])
+    assert any(
+        event["event"] in {"assist_expired", "assist_rejected"}
+        and event.get("role") == "experience"
+        for event in result["trace"]
+    )
 
 
 async def test_assisted_delivery_still_requires_program_timing_checks():
@@ -312,29 +527,6 @@ async def test_assisted_delivery_still_requires_program_timing_checks():
                     ],
                 },
             )
-        if names == {"final_precheck"}:
-            phases.append("final_precheck")
-            assert body["reasoning_effort"] == "low"
-            assert prompt["task"]["days"] == [1, 2]
-            assert prompt["task"]["place_ids"] == ["p0", "p1"]
-            assert prompt["draft"]["stops"][0]["start_time"] == "10:00"
-            return reply(
-                "final_precheck",
-                {
-                    "reason": "完整行程复查",
-                    "suggestions": [
-                        {
-                            "action": "adjust",
-                            "targets": [{"day": 2, "place_id": "p1"}],
-                            "user_basis": "软偏好",
-                            "change": "可考虑午后增加休息",
-                            "benefit": "节奏更宽松",
-                            "tradeoff": "压缩自由时间",
-                            "evidence_refs": ["requirements"],
-                        }
-                    ],
-                },
-            )
         assert names == {"draft_proposal"}
         phases.append(prompt["task"])
         if prompt["task"] == "first_draft":
@@ -342,7 +534,9 @@ async def test_assisted_delivery_still_requires_program_timing_checks():
         (issue,) = prompt["validation_issues"]
         assert issue["code"] == "connection"
         assert prompt["revision_days"] == [1]
-        assert prompt["assist_suggestions"][0]["stage"] == "initial_precheck"
+        assert all(
+            row["stage"] == "initial_precheck" for row in prompt.get("assist_suggestions", [])
+        )
         return reply("draft_proposal", phase_packet(prompt, original, queries=[]))
 
     settings = configured().model_copy(update={"assisted_planning": True, "evidence_first": True})
@@ -354,13 +548,9 @@ async def test_assisted_delivery_still_requires_program_timing_checks():
     )
     assert result["outcome"] == "ready", (result["error"], result["issues"])
     assert result["review"] is None and result["itinerary"] == original
-    assert phases == ["first_draft", "initial_precheck", "revision", "final_precheck"]
-    assert result["assist_suggestions"][-1]["status"] == "final_observation"
-    assert next(
-        i
-        for i, row in enumerate(result["trace"])
-        if row.get("stage") == "final_precheck" and row["event"] == "assist_complete"
-    ) < next(i for i, row in enumerate(result["trace"]) if row["event"] == "validation")
+    assert [phase for phase in phases if phase != "initial_precheck"] == ["first_draft", "revision"]
+    assert phases.count("initial_precheck") <= 1
+    assert all(row["stage"] == "initial_precheck" for row in result["assist_suggestions"])
 
 
 def test_declined_suggestion_reopens_only_when_relevant_facts_change():
@@ -437,3 +627,102 @@ async def test_planner_can_request_the_same_constraint_check_again():
         await session.close()
 
     assert len(finished) == 2
+
+
+@pytest.mark.parametrize(
+    "change", ["new_evidence", "unrelated_day_changed", "related_evidence_changed", "draft_changed"]
+)
+async def test_pending_advice_waits_for_next_window_only_while_current(change):
+    req = requirements(days=2)
+    session = AssistSession({}, Settings(_env_file=None), req, None, None, [])
+    snapshot = Itinerary.model_validate(itinerary(days=2))
+    request = AssistRequest.model_validate(task("constraint", focus="route"))
+    route = {"day": 1, "origin_id": "o", "destination_id": "p0", "duration_minutes": 5}
+    evidence = {"route-first": route}
+    context = {
+        "facts": [],
+        "weather": {},
+        "routes": [route],
+        "revision_request": None,
+        "evidence": evidence,
+    }
+    executor = SimpleNamespace(_known=lambda pid: pid == "p0")
+    started, can_finish = asyncio.Event(), asyncio.Event()
+
+    async def complete(*_):
+        started.set()
+        await can_finish.wait()
+        return AdviceReport(
+            reason="给首站多留交通时间",
+            suggestion=Advice(
+                action="adjust",
+                targets=[{"day": 1, "place_id": "p0"}],
+                user_basis="确保按时到达",
+                change="推迟首站时刻",
+                benefit="留足交通时间",
+                tradeoff="稍晚抵达",
+                evidence_refs=["route-first"],
+            ),
+        ), evidence
+
+    session.run = complete
+    try:
+        session.launch([request], snapshot, context, executor, None)
+        await asyncio.wait_for(started.wait(), 1)
+        (pending,) = session.tasks
+        assert await asyncio.wait_for(session.take(snapshot, context, executor), 1) == []
+        assert pending in session.tasks and not pending.done()
+
+        if change in {"new_evidence", "unrelated_day_changed"}:
+            if change == "unrelated_day_changed":
+                new_day = snapshot.stops[1].model_copy(update={"reason": "另一天的说明修改"})
+                snapshot = snapshot.model_copy(update={"stops": [snapshot.stops[0], new_day]})
+            context = {
+                **context,
+                "evidence": {
+                    **evidence,
+                    "fact-new": {
+                        "place_id": "p0",
+                        "day": 1,
+                        "status": "found",
+                    },
+                },
+            }
+            can_finish.set()
+            await pending
+            (suggestion,) = await session.take(snapshot, context, executor)
+            assert suggestion["evidence"] == evidence
+            assert await session.take(snapshot, context, executor) == []
+        else:
+            if change == "related_evidence_changed":
+                context = {**context, "evidence": {"route-now": {**route, "duration_minutes": 25}}}
+                expected_reason = "evidence_changed"
+            else:
+                changed = snapshot.stops[0].model_copy(update={"start_time": "10:15"})
+                snapshot = snapshot.model_copy(update={"stops": [changed, snapshot.stops[1]]})
+                expected_reason = "stale_snapshot"
+            assert await session.take(snapshot, context, executor) == []
+            assert not session.tasks
+            assert session.trace[-1]["reason"] == expected_reason
+    finally:
+        await session.close()
+    if change in {"related_evidence_changed", "draft_changed"}:
+        assert pending.cancelled()
+
+
+def test_correct_note_requires_removing_the_original_excerpt():
+    original = itinerary()
+    excerpt = "已用地铁路线 5 分钟"
+    original["stops"][0]["reason"] = excerpt
+    candidate = deepcopy(original)
+    candidate["stops"][0]["reason"] = f"{excerpt}，请提前出发。"
+    source = Itinerary.model_validate(original)
+    advice = {
+        "action": "correct_note",
+        "targets": [{"day": 1, "place_id": "p0"}],
+        "alternatives": [],
+        "excerpt": excerpt,
+    }
+    assert not advice_applied(advice, source, Itinerary.model_validate(candidate))
+    candidate["stops"][0]["reason"] = "已查步行路线 5 分钟。"
+    assert advice_applied(advice, source, Itinerary.model_validate(candidate))

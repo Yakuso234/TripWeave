@@ -827,7 +827,7 @@ class Store:
                 ):
                     raise StoreError(409, "候选依据的需求或行程已过时，请重新生成")
                 if candidate.get("constraint_exceptions") and not confirm_exceptions:
-                    raise StoreError(409, "请先确认接受本次行程的上限例外")
+                    raise StoreError(409, "请先确认接受本次行程的例外")
                 trip["accepted_plan"] = candidate
                 trip["accepted_version"] += 1
                 trip["updated_at"] = now()

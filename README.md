@@ -37,9 +37,10 @@ uv --cache-dir .runtime/uv-cache sync --locked
 | `DEEPSEEK_API_KEY` | DeepSeek 模式必需；可在本机接入设置或 `.env` 配置 |
 | `LLM_BASE_URL` / `LLM_MODEL` | 默认 DeepSeek 官方地址与 `deepseek-flash`；模型别名可修改 |
 | `TRIPWEAVE_EVIDENCE_FIRST` | 默认 `true`，DeepSeek 新规划先查证据再排时刻；设为 `false` 可复跑草稿优先对照 |
-| `TRIPWEAVE_ASSISTED_PLANNING` | 默认 `true`，支持按需协助，首份带时刻草稿及交付前完整草稿各做一次约束预检。程序硬校验负责放行。设为 `false` 可走历史模型校验流程做对照 |
+| `TRIPWEAVE_ASSISTED_PLANNING` | 默认 `true`。首稿预检与排程并行，独立检查只针对具体语义疑点，程序硬校验负责放行。设为 `false` 可走历史模型校验流程做对照 |
 | `TRIPWEAVE_PLANNER_MODEL` / `TRIPWEAVE_EXPERIENCE_MODEL` / `TRIPWEAVE_CONSTRAINT_MODEL` | 可独立指定模型。默认排程用 `LLM_MODEL`，两个协助角色继承排程模型 |
 | `TRIPWEAVE_PLANNER_EFFORT` / `TRIPWEAVE_RESEARCH_EFFORT` / `TRIPWEAVE_REVIEWER_EFFORT` | 默认 `high`。末尾校验档位用于旧对照流程。体验 Agent 默认 `high`，约束预检默认 `low` |
+| `TRIPWEAVE_CHECKER_MODEL` / `TRIPWEAVE_CHECKER_EFFORT` / `TRIPWEAVE_CHECKER_MAX_TOKENS` | 独立检查默认使用 `LLM_MODEL` 和 `low` 思考，输出上限留空时使用供应商默认值 |
 | `TRIPWEAVE_DATABASE` | 默认 `.runtime/tripweave.sqlite3`，本地无需额外数据库服务 |
 | `DATABASE_URL` | 可选 PostgreSQL 连接串，优先于本地路径；详见部署说明 |
 | `TRIPWEAVE_MAX_REQUESTS` / `TRIPWEAVE_RUN_TIMEOUT` | 单次规划共享时限，默认 600 秒。模型请求数可配置 |

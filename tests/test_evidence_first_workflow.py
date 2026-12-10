@@ -305,7 +305,8 @@ def test_one_closed_day_does_not_clear_a_two_day_choice(second_day_closed):
     )
 
 
-async def test_unavailable_route_is_reported_once_then_left_for_the_user(monkeypatch):
+@pytest.mark.parametrize("reroute", [True, False])
+async def test_unavailable_route_requires_rerouting_even_with_locked_cap(monkeypatch, reroute):
     monkeypatch.delenv("TRIPWEAVE_EVIDENCE_FIRST")
     draft = itinerary()
     draft["stops"][0]["place_id"] = "p1"
@@ -325,28 +326,36 @@ async def test_unavailable_route_is_reported_once_then_left_for_the_user(monkeyp
         if tool == "plan_skeleton":
             return reply(tool, skeleton())
         if tool == "review_report":
+            assert reroute
             (row,) = prompt["route_table"]
-            assert row["status"] == "awaiting_user_confirmation"
-            assert row["duration_minutes"] is None
+            assert row["status"] == "map_estimate"
             return reply(tool, {"summary": "合成校验通过", "suggestions": []})
         if prompt["task"] != "first_draft":
             assert prompt["revision_days"] == [1]
-            assert any(
-                issue["code"] == "route_queries_missing" for issue in prompt["validation_issues"]
-            )
+            issue = next(i for i in prompt["validation_issues"] if i["code"] == "route_unavailable")
+            assert (issue["day"], issue["origin_id"], issue["destination_id"]) == (1, "o", "p1")
+            if reroute:
+                return reply(tool, phase_packet(prompt, itinerary(), queries=[]))
         return reply(tool, phase_packet(prompt, draft, queries=[]))
 
     result = await run_plan(
-        requirements(transport="walking"),
+        requirements(
+            transport="walking",
+            max_transport_minutes=30,
+            strict_preferences=["max_transport_minutes"],
+        ),
         "deepseek",
         configured(),
         transport=httpx2.MockTransport(provider),
     )
-    assert result["outcome"] == "ready", (result["error"], result["issues"])
     assert len(route_calls) == 1
-    assert phases == ["plan_skeleton", "draft_proposal", "draft_proposal", "review_report"]
-    assert result["route_table"][0]["status"] == "awaiting_user_confirmation"
-    assert result["route_table"][0]["duration_minutes"] is None
+    if reroute:
+        assert result["outcome"] == "ready", (result["error"], result["issues"])
+        assert phases == ["plan_skeleton", "draft_proposal", "draft_proposal", "review_report"]
+    else:
+        assert result["outcome"] == "incomplete", (result["error"], result["issues"])
+        assert result["daily_metrics"][0]["transport_minutes"] is None
+        assert result["constraint_exceptions"] == []
 
 
 async def test_optional_place_lookup_does_not_repeat_http_after_no_exact_match(monkeypatch):

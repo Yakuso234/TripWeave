@@ -172,7 +172,14 @@ class TransferTiming(BaseModel):
 
 
 StopKind = Literal[
-    "activity", "booking", "meal", "hotel", "luggage_dropoff", "luggage_pickup", "departure"
+    "activity",
+    "booking",
+    "meal",
+    "hotel",
+    "luggage_dropoff",
+    "luggage_pickup",
+    "departure",
+    "transit",
 ]
 
 
@@ -189,7 +196,7 @@ class Stop(BaseModel):
     )
     kind: StopKind = Field(
         default="activity",
-        description="activity参观，booking固定预约，meal用餐，hotel住宿，luggage_dropoff寄存，luggage_pickup取行李，departure抵达离城车站或机场；纯休息不建站",
+        description="activity参观，booking固定预约，meal用餐，hotel住宿，luggage_dropoff寄存，luggage_pickup取行李，departure抵达离城车站或机场，transit集合或候车；纯休息不建站",
     )
     reason: str = Field(max_length=1000)
     title: str = Field(default="", max_length=100)

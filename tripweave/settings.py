@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     constraint_model: str | None = Field(
         default=None, validation_alias="TRIPWEAVE_CONSTRAINT_MODEL"
     )
+    checker_model: str | None = Field(default=None, validation_alias="TRIPWEAVE_CHECKER_MODEL")
     assisted_planning: bool = Field(default=True, validation_alias="TRIPWEAVE_ASSISTED_PLANNING")
     evidence_first: bool = Field(default=True, validation_alias="TRIPWEAVE_EVIDENCE_FIRST")
     planner_effort: Literal["low", "high", "max"] = Field(
@@ -39,6 +40,9 @@ class Settings(BaseSettings):
     )
     reviewer_effort: Literal["low", "high", "max"] = Field(
         default="high", validation_alias="TRIPWEAVE_REVIEWER_EFFORT"
+    )
+    checker_effort: Literal["low", "high", "max"] = Field(
+        default="low", validation_alias="TRIPWEAVE_CHECKER_EFFORT"
     )
     run_timeout: int | None = Field(default=600, ge=5, validation_alias="TRIPWEAVE_RUN_TIMEOUT")
     max_requests: int | None = Field(default=None, ge=2, validation_alias="TRIPWEAVE_MAX_REQUESTS")
@@ -51,6 +55,9 @@ class Settings(BaseSettings):
     reviewer_max_tokens: int | None = Field(
         default=None, ge=1, le=393216, validation_alias="TRIPWEAVE_REVIEWER_MAX_TOKENS"
     )
+    checker_max_tokens: int | None = Field(
+        default=None, ge=1, le=393216, validation_alias="TRIPWEAVE_CHECKER_MAX_TOKENS"
+    )
     max_candidates: int | None = Field(
         default=None, ge=1, validation_alias="TRIPWEAVE_MAX_CANDIDATES"
     )
@@ -59,7 +66,9 @@ class Settings(BaseSettings):
     )
     database_url: SecretStr | None = Field(default=None, validation_alias="DATABASE_URL")
 
-    def generation_settings(self, role: Literal["planner", "research", "reviewer"]) -> dict:
+    def generation_settings(
+        self, role: Literal["planner", "research", "reviewer", "checker"]
+    ) -> dict:
         """None omits the provider cap; it does not send a zero/null cap."""
         cap = getattr(self, f"{role}_max_tokens")
         result = {
@@ -73,12 +82,14 @@ class Settings(BaseSettings):
     def model_for(self, role: str) -> str:
         if role in {"experience", "constraint"}:
             return getattr(self, f"{role}_model") or self.planner_model or self.model
+        if role == "checker":
+            return self.checker_model or self.model
         return (self.planner_model or self.model) if role == "planner" else self.model
 
     def thinking_configuration(self) -> dict:
         efforts = {"planner": self.planner_effort, "research": self.research_effort}
         if self.assisted_planning:
-            efforts.update(experience="dynamic", constraint="dynamic")
+            efforts.update(experience="dynamic", constraint="dynamic", checker=self.checker_effort)
         else:
             efforts["reviewer"] = self.reviewer_effort
         return {role: {"enabled": True, "effort": effort} for role, effort in efforts.items()}
