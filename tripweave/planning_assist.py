@@ -21,6 +21,7 @@ Role = Literal["experience", "constraint"]
 Day = Annotated[int, Field(ge=1, le=7)]
 Text = Annotated[str, Field(min_length=1, max_length=420)]
 Focus = Literal["weather", "pace", "route", "meal", "hotel", "luggage", "reservation", "notes"]
+DecisionPoint = Literal["first_draft", "revision"]
 
 
 class AssistRequest(Contract):
@@ -29,6 +30,12 @@ class AssistRequest(Contract):
     days: list[Day] = Field(min_length=1, max_length=7)
     place_ids: list[PlaceId] = Field(min_length=1, max_length=56)
     question: Text
+    parallel_work: Text | None = Field(
+        default=None, description="主规划在等建议期间可以独立推进的具体工作"
+    )
+    decision_point: DecisionPoint | None = Field(
+        default=None, description="骨架派单在首次排时时收口，带时刻草稿派单在下一次修订时收口"
+    )
     effort: Literal["low", "high"] = Field(
         default_factory=lambda data: "high" if data.get("role") == "experience" else "low"
     )
@@ -70,32 +77,37 @@ class ConstraintReport(Contract):
     suggestions: list[Advice] = Field(max_length=5)
 
 
-CONSTRAINT_DISPATCH = """
-可在assist_requests主动请约束Agent核对一个会影响安排的疑点。标明日期、地点、要核对的用户原话或字段。
-默认low；复杂跨天或多个硬要求联动才考虑high。程序能算的路线时长、时窗直接用已有结果。
+ASSIST_DISPATCH = """
+只在问题尚未决定、答案会改变安排、且你能先做其他独立工作时派单。如果派完只能原地等，
+或凭现有证据马上能解决，直接处理。question写具体问题，parallel_work写你会先做什么；
+骨架填decision_point=first_draft，带时刻草稿填revision。先做另一个决定，别并行解同一个问题。
+到了决策点，只用已经返回且证据仍适用的建议。没有建议就自己决定，别为同一问题重派或因迟到建议重开。
+约束Agent只核对一个程序难以判断的疑点，标明日期、地点、用户原话或字段。默认low，复杂联动才考虑high。
+已知证据、路线时长和时窗由你或程序直接核对。已有自动首稿预检时，不主动重复派同一项检查。
 """
 
 SKELETON_ASSIST_INSTRUCTIONS = (
-    CONSTRAINT_DISPATCH
+    ASSIST_DISPATCH
     + """
 【骨架取证期间】可请体验Agent用high比较一处待决定的安排，写明现方案、备选、保留项与判断标准。
-例如「第2天小雨，下午是否换同片区室内活动？保留固定入场和午休，比较路程和游玩收益。」
+例如请体验Agent比较第2天下午的雨备，你先排第1天和固定预约。到首次排时再决定是否采用。
 只给相关日期和已知地点。骨架可看顺序、停留和依赖，具体时刻留给排时。
 """
 )
 
 PLANNER_ASSIST_INSTRUCTIONS = (
-    CONSTRAINT_DISPATCH
+    ASSIST_DISPATCH
     + """
-首份可校验的带时刻草稿自动并行预检一次。仅在正常排时或修订时使用已返回且证据适用的建议。
-在assist_decisions填采纳或拒绝及理由；采纳才写进草稿，并改齐受影响的日期。拒绝后依据变化才重新考虑。
+首份可校验的带时刻草稿自动并行预检一次。没有已知的后续工作可并行时，不另发主动约束任务。
+在assist_decisions填采纳或拒绝及理由；采纳才写进草稿，并改齐受影响的日期。主规划只在依据变化后自行重新判断。
 保留已确认事项，程序核实的错误仍要修正。临近交付无具体疑点时直接走硬校验。
 """
 )
 
 
 EXPERIENCE_INSTRUCTIONS = """
-你是旅行体验Agent。围绕给定任务在原方案上找一项值得采纳的变化，完成后一次返回。
+你是旅行体验Agent。仅比较主规划尚未决定的这一项取舍，给出一条建议或返回空建议。
+优先用现有证据，只有会改变结论的关键依据才补查。证据已足够就返回，让主规划在约定决策点使用结果。
 只比较所指日期和站点的当前安排与备选，以及确实受影响的前后衔接。任务若只有笼统的全程优化目标，请返回空建议并指出缺少哪个具体决定。
 对比原方案与备选在兴趣、天气、正餐、休息、强度、步行、路线和时间上的实际收益与代价，允许减掉绕路的可选点、
 保留留白或提出室内雨备。没实质提升时 suggestion 为空并说明。结合用户硬条件、固定预约、必去、同行限制及手选酒店。
@@ -121,6 +133,7 @@ CONSTRAINT_INSTRUCTIONS = (
     CONSTRAINT_COMMON
     + """
 只检查派单指定疑点与直接依赖。骨架看站序和跨天依赖，带时刻草稿可核对时段与实际备注。
+只处理程序难以判断的疑点，已有证据足以判断时直接给结论，别复算整个方案。
 建议最小修法并定位相关站点。涉及锁定的逐日上限时，说明超量及需要用户接受的取舍。
 """
 )
@@ -188,7 +201,7 @@ class AssistSession:
         self.usage, self.recorder, self.trace = usage, recorder, trace
         self.tasks = {}
         self.retired_tasks = set()
-        self.seen = set()
+        self.sent = set()
         self.history = []
         self.originals = {}
         self.web_cache = {}
@@ -202,6 +215,7 @@ class AssistSession:
             days=list(range(1, self.req.days + 1)),
             place_ids=list(dict.fromkeys(stop.place_id for stop in snapshot.stops)),
             question=question,
+            decision_point="revision",
         )
 
     def launch(self, requests, snapshot, context, executor, forecast, *, stage="assist"):
@@ -211,6 +225,17 @@ class AssistSession:
         for request in requests:
             scope = set(request.days)
             places = set(request.place_ids)
+            decision_point = "revision" if isinstance(snapshot, Itinerary) else "first_draft"
+            if stage == "assist" and request.decision_point != decision_point:
+                self.trace.append(
+                    {
+                        "event": "assist_skipped",
+                        "stage": stage,
+                        "role": request.role,
+                        "reason": "decision_point_mismatch",
+                    }
+                )
+                continue
             if not scope <= set(range(1, self.req.days + 1)) or not places <= {
                 place_id for day, place_id in known if day in scope
             }:
@@ -223,24 +248,22 @@ class AssistSession:
                     }
                 )
                 continue
-            key = None
-            if request.role == "experience":
-                key = (
-                    request.focus,
-                    tuple(sorted(scope)),
-                    tuple(sorted(places)),
-                    self.basis(scope, places, context),
-                )
-            if key in self.seen or any(
-                active.role == request.role and active_stage == stage
-                for active, _, active_stage, _ in self.tasks.values()
-            ):
+            key = (
+                stage,
+                request.role,
+                request.focus,
+                frozenset(scope),
+                frozenset(places),
+                request.decision_point,
+                " ".join(request.question.split()).casefold(),
+            )
+            if key in self.sent:
                 self.trace.append(
                     {
                         "event": "assist_skipped",
                         "stage": stage,
                         "role": request.role,
-                        "reason": "duplicate_or_active",
+                        "reason": "duplicate_request",
                     }
                 )
                 continue
@@ -256,8 +279,7 @@ class AssistSession:
                     }
                 )
                 continue
-            if key is not None:
-                self.seen.add(key)
+            self.sent.add(key)
             task = asyncio.create_task(self.run(request, context, executor, forecast, stage))
             self.tasks[task] = request, snapshot, stage, self.known_evidence(request, context)
             self.trace.append(
@@ -269,6 +291,7 @@ class AssistSession:
                     "snapshot": revision,
                     "days": sorted(scope),
                     "focus": request.focus,
+                    "decision_point": request.decision_point,
                 }
             )
 
@@ -474,14 +497,29 @@ class AssistSession:
             )
         return response.output, evidence
 
-    async def take(self, snapshot, context, executor):
+    async def take(
+        self, snapshot, context, executor, *, decision_point: DecisionPoint | Literal["delivery"]
+    ):
         revision = fingerprint(snapshot.model_dump(mode="json"))
         self.discard_stale(snapshot, context)
         ready = []
         for task, (request, base, stage, _) in list(self.tasks.items()):
-            if not task.done():
+            if decision_point not in {request.decision_point, "delivery"}:
                 continue
             self.tasks.pop(task)
+            if not task.done():
+                task.cancel()
+                self.retired_tasks.add(task)
+                self.trace.append(
+                    {
+                        "event": "assist_expired",
+                        "role": request.role,
+                        "snapshot": fingerprint(base.model_dump(mode="json")),
+                        "stage": stage,
+                        "reason": "decision_reached",
+                    }
+                )
+                continue
             if task.cancelled():
                 continue
             try:

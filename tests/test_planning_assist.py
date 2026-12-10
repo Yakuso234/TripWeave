@@ -27,13 +27,15 @@ from tripweave.settings import Settings
 from tripweave.storage import Store, StoreError
 
 
-def task(role="experience", effort=None, focus="weather"):
+def task(role="experience", effort=None, focus="weather", decision_point="first_draft"):
     return {
         "role": role,
         "focus": focus,
         "days": [1],
         "place_ids": ["p0"],
         "question": "核对第一天轻松程度与天气备选",
+        "parallel_work": "查询另一段路线，保留原有固定预约",
+        "decision_point": decision_point,
         **({"effort": effort} if effort is not None else {}),
     }
 
@@ -339,6 +341,12 @@ async def test_advisors_overlap_route_queries_and_planner_decides_once(decision,
         if "plan_skeleton" in names:
             phases.append("skeleton")
             assert body["model"] == "deepseek-v4-pro"
+            instructions = " ".join(
+                row["content"] for row in body["messages"] if row["role"] == "system"
+            )
+            assert "只能原地等" in instructions
+            assert "凭现有证据马上能解决" in instructions
+            assert "first_draft" in instructions and "parallel_work" in instructions
             return reply(
                 "plan_skeleton",
                 skeleton_for(original)
@@ -613,33 +621,67 @@ def test_declined_suggestion_reopens_only_when_relevant_facts_change():
     assert new["basis"] != first["basis"]
 
 
-async def test_planner_can_request_the_same_constraint_check_again():
+@pytest.mark.parametrize("role", ["experience", "constraint"])
+async def test_only_identical_advisor_requests_are_deduplicated(role):
     req = requirements()
     session = AssistSession({}, Settings(_env_file=None), req, None, None, [])
     snapshot = SkeletonProposal.model_validate(skeleton_for(itinerary()))
-    request = AssistRequest.model_validate(task("constraint", focus="notes"))
+    request = AssistRequest.model_validate(task(role, focus="notes"))
     finished = []
 
     async def complete(*_):
         finished.append(True)
 
     session.run = complete
-    for _ in range(2):
-        session.launch([request], snapshot, {}, None, None)
-        await asyncio.gather(*session.tasks)
-        await session.close()
+    context = {"evidence": {}}
+    session.launch([request], snapshot, context, None, None)
+    repeated = request.model_copy(update={"question": "再次核对相同站点的说明"})
+    session.launch([request], snapshot, context, None, None)
+    assert len(session.tasks) == 1
+    assert session.trace[-1]["reason"] == "duplicate_request"
+    session.launch([repeated], snapshot, context, None, None)
+    assert len(session.tasks) == 2
+    await asyncio.gather(*session.tasks)
+    await session.close()
+    assert finished == [True, True]
 
-    assert len(finished) == 2
+
+@pytest.mark.parametrize("decision_point", [None, "revision", "first_draft"])
+async def test_active_advisor_checks_stage_without_judging_parallel_work(decision_point):
+    session = AssistSession({}, Settings(_env_file=None), requirements(), None, None, [])
+    snapshot = SkeletonProposal.model_validate(skeleton_for(itinerary()))
+    request = AssistRequest.model_validate(
+        task() | {"parallel_work": None, "decision_point": decision_point}
+    )
+
+    session.launch([request], snapshot, {"evidence": {}}, None, None)
+    try:
+        if decision_point == "first_draft":
+            assert len(session.tasks) == 1
+        else:
+            assert not session.tasks
+            assert session.trace[-1]["reason"] == "decision_point_mismatch"
+    finally:
+        await session.close()
 
 
 @pytest.mark.parametrize(
-    "change", ["new_evidence", "unrelated_day_changed", "related_evidence_changed", "draft_changed"]
+    "change",
+    [
+        "new_evidence",
+        "unrelated_day_changed",
+        "related_evidence_changed",
+        "draft_changed",
+        "decision_reached",
+    ],
 )
 async def test_pending_advice_waits_for_next_window_only_while_current(change):
     req = requirements(days=2)
     session = AssistSession({}, Settings(_env_file=None), req, None, None, [])
     snapshot = Itinerary.model_validate(itinerary(days=2))
-    request = AssistRequest.model_validate(task("constraint", focus="route"))
+    request = AssistRequest.model_validate(
+        task("constraint", focus="route", decision_point="revision")
+    )
     route = {"day": 1, "origin_id": "o", "destination_id": "p0", "duration_minutes": 5}
     evidence = {"route-first": route}
     context = {
@@ -673,7 +715,12 @@ async def test_pending_advice_waits_for_next_window_only_while_current(change):
         session.launch([request], snapshot, context, executor, None)
         await asyncio.wait_for(started.wait(), 1)
         (pending,) = session.tasks
-        assert await asyncio.wait_for(session.take(snapshot, context, executor), 1) == []
+        assert (
+            await asyncio.wait_for(
+                session.take(snapshot, context, executor, decision_point="first_draft"), 1
+            )
+            == []
+        )
         assert pending in session.tasks and not pending.done()
 
         if change in {"new_evidence", "unrelated_day_changed"}:
@@ -693,23 +740,37 @@ async def test_pending_advice_waits_for_next_window_only_while_current(change):
             }
             can_finish.set()
             await pending
-            (suggestion,) = await session.take(snapshot, context, executor)
+            assert (
+                await session.take(snapshot, context, executor, decision_point="first_draft") == []
+            )
+            (suggestion,) = await session.take(
+                snapshot, context, executor, decision_point="revision"
+            )
             assert suggestion["evidence"] == evidence
-            assert await session.take(snapshot, context, executor) == []
+            assert await session.take(snapshot, context, executor, decision_point="revision") == []
         else:
             if change == "related_evidence_changed":
                 context = {**context, "evidence": {"route-now": {**route, "duration_minutes": 25}}}
                 expected_reason = "evidence_changed"
-            else:
+            elif change == "draft_changed":
                 changed = snapshot.stops[0].model_copy(update={"start_time": "10:15"})
                 snapshot = snapshot.model_copy(update={"stops": [changed, snapshot.stops[1]]})
                 expected_reason = "stale_snapshot"
-            assert await session.take(snapshot, context, executor) == []
+            else:
+                expected_reason = "decision_reached"
+            assert (
+                await asyncio.wait_for(
+                    session.take(snapshot, context, executor, decision_point="revision"), 1
+                )
+                == []
+            )
             assert not session.tasks
             assert session.trace[-1]["reason"] == expected_reason
+            session.launch([request], snapshot, context, executor, None)
+            assert not session.tasks
     finally:
         await session.close()
-    if change in {"related_evidence_changed", "draft_changed"}:
+    if change in {"related_evidence_changed", "draft_changed", "decision_reached"}:
         assert pending.cancelled()
 
 

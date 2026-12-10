@@ -1670,7 +1670,9 @@ async def run_planning_graph(
         skeleton = state.get("skeleton") if phase == "first_draft" else None
         source_draft = state.get("candidate") or skeleton
         suggestions = (
-            await assist.take(source_draft, assist_context(source_draft, state), executor)
+            await assist.take(
+                source_draft, assist_context(source_draft, state), executor, decision_point=phase
+            )
             if assist and source_draft and assist.tasks
             else []
         )
@@ -2994,7 +2996,10 @@ async def run_planning_graph(
         if not issues and assist:
             if assist.tasks:
                 unused = await assist.take(
-                    state["candidate"], assist_context(state["candidate"], state), executor
+                    state["candidate"],
+                    assist_context(state["candidate"], state),
+                    executor,
+                    decision_point="delivery",
                 )
                 for row in unused:
                     row["status"] = "unused"

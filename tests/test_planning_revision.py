@@ -214,6 +214,8 @@ async def test_automatic_precheck_keeps_low_when_planner_also_requests_high():
         "focus": "notes",
         "question": "核对首站备注是否声称已预约。",
         "effort": "high",
+        "parallel_work": "核对其他站点的路线和衔接",
+        "decision_point": "revision",
     }
 
     async def provider(request):
