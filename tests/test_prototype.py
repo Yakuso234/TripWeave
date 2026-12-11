@@ -370,6 +370,7 @@ def test_full_api_versions_restore_and_pages(tmp_path, monkeypatch):
     assert stale["source_plan_id"] == first["id"]
     assert previous_inputs[-1]["revision_request"] == "保留博物馆"
     assert previous_inputs[-1]["itinerary"] == first["itinerary"]
+    assert previous_inputs[-1]["route_table"] == first["route_table"]
     assert client.get(url).json()["accepted_plan"]["id"] == first["id"]
     req["start_time"] = "10:00"
     assert (

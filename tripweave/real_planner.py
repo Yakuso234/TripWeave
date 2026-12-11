@@ -969,6 +969,7 @@ class PlanningState(TypedDict, total=False):
     user_decision: dict
     check_findings: list[dict]
     revision_evidence_followup: list[dict]
+    edit_waiting_for_routes: bool
     protected_days: list[int]
 
 
@@ -1295,6 +1296,11 @@ async def run_planning_graph(
     # be stored with the candidate result. It is not a LangGraph checkpoint.
     progress = {} if progress is None else progress
     edit_base = None if continuation else user_edit_base(req, previous_plan)
+    edit_context = (
+        {key: value for key, value in previous_plan.items() if key != "route_table"}
+        if previous_plan
+        else None
+    )
     trip_days = set(range(1, req.days + 1))
 
     def record(update):
@@ -1633,6 +1639,8 @@ async def run_planning_graph(
                 "known_places": packet_context(list(known_places().values())),
                 "validation_issues": issues,
             }
+            if edit_context and edit_context.get("itinerary"):
+                prompt["previous_plan"] = model_context(edit_context)
             with recorder.stage("skeleton") if recorder else nullcontext():
                 response = await agent.run(
                     json.dumps(prompt, ensure_ascii=False),
@@ -1734,7 +1742,7 @@ async def run_planning_graph(
             ),
             "known_places": packet_context(list(known_places().values())),
             "revision_request": (previous_plan or {}).get("revision_request"),
-            "previous_plan": model_context(previous_plan) if phase == "first_draft" else None,
+            "previous_plan": model_context(edit_context) if phase == "first_draft" else None,
             "draft": state["candidate"].model_dump(mode="json") if state.get("candidate") else None,
             "evidence_results": state.get("evidence_results", []),
             "planning_facts": model_context(data.get("planning_facts", [])),
@@ -2034,6 +2042,11 @@ async def run_planning_graph(
             "protected_days": sorted(protected_days),
             "revision_evidence_followup": (
                 batch.approved_followup(output, revision_followups_seen) if batch else []
+            ),
+            "edit_waiting_for_routes": (
+                isinstance(output, UserEditRevision)
+                and candidate == source_draft
+                and any(query.kind == "route" for query in output.query_requests)
             ),
             "outcome": None,
             "planning_phase": phase,
@@ -2449,10 +2462,8 @@ async def run_planning_graph(
             }
         )
 
-    async def collect_skeleton_evidence(state: PlanningState) -> dict:
-        skeleton = state["skeleton"]
-        phase = "skeleton_evidence"
-        routes, _ = required_routes(skeleton)
+    async def collect_adjacent_routes(draft, phase):
+        routes, _ = required_routes(draft)
         queries = list({query_key(q): q for q in routes}.values())
         results = []
         for offset in range(0, len(queries), MAX_BATCH_QUERIES):
@@ -2463,6 +2474,45 @@ async def run_planning_graph(
             )
             results.extend(batch["results"])
             record({"query_log": results.copy(), "evidence_results": results.copy()})
+        return results
+
+    async def collect_edit_evidence(state: PlanningState) -> dict:
+        record({"planning_protocol": "evidence_first"})
+        draft = state["candidate"]
+        if (previous_plan.get("requirements") or {}).get("transport") == req.transport:
+            modes = {"步行"} if req.transport == "walking" else {"步行", "公共交通"}
+            pairs = {
+                (origin, stop.place_id)
+                for _, _, origin, _, stop in planned_legs(req, draft, data["origin"]["id"])
+                if origin != stop.place_id
+                and origin in maps.places
+                and stop.place_id in maps.places
+            }
+            for row in previous_plan.get("route_table") or []:
+                pair = row.get("origin_id"), row.get("destination_id")
+                duration = row.get("duration_minutes")
+                if (
+                    pair in pairs
+                    and row.get("status") == "map_estimate"
+                    and type(duration) is int
+                    and duration >= 0
+                    and row.get("mode") in modes
+                ):
+                    maps.cache.setdefault((*pair, req.transport), row)
+        results = await collect_adjacent_routes(draft, "user_edit_evidence")
+        data["pending_route_checks"] = sorted(unavailable_route_pairs(results))
+        return record(
+            {
+                "query_log": results,
+                "evidence_results": [item for item in results if item["status"] != "ok"],
+                "planning_protocol": "evidence_first",
+            }
+        )
+
+    async def collect_skeleton_evidence(state: PlanningState) -> dict:
+        skeleton = state["skeleton"]
+        phase = "skeleton_evidence"
+        results = await collect_adjacent_routes(skeleton, phase)
         additional = await executor.execute(
             skeleton.query_requests, phase=phase, model_round=usage.requests
         )
@@ -2600,9 +2650,17 @@ async def run_planning_graph(
         trip_wide_decision = any(
             query_key(query) not in remaining_route_keys for query in legacy_initial_missing
         )
+        edit_route_answer = False
         for item in results if not light_issues else []:
             query = item["query"]
             kind = query["kind"]
+            if (
+                state.get("edit_waiting_for_routes")
+                and kind == "route"
+                and item.get("new_information")
+                and not item.get("requested_by")
+            ):
+                edit_route_answer = True
             if settings.evidence_first and item.get("code") == "place_unresolved":
                 key = query_key(query)
                 if key in reported_unresolved_places:
@@ -2731,7 +2789,7 @@ async def run_planning_graph(
             "evidence_results": results,
             "query_log": log,
             "issues": issues,
-            "facts_updated": trip_wide_decision or bool(decision_days),
+            "facts_updated": trip_wide_decision or bool(decision_days) or edit_route_answer,
             "evidence_revision_days": None if trip_wide_decision else sorted(decision_days),
             "outcome": None,
             "light_check_failed": bool(light_issues),
@@ -3367,9 +3425,13 @@ async def run_planning_graph(
     def after_prepare(state):
         if state.get("outcome"):
             return END
+        if edit_base is not None:
+            return "collect_edit_evidence"
         return (
             "propose_skeleton"
-            if settings.evidence_first and not (continuation or previous_plan)
+            if settings.evidence_first
+            and not continuation
+            and (not edit_context or edit_context.get("itinerary"))
             else "propose"
         )
 
@@ -3422,6 +3484,7 @@ async def run_planning_graph(
     graph.add_node("preflight", preflight)
     graph.add_node("prepare_evidence", prepare_evidence)
     graph.add_node("propose_skeleton", propose_skeleton)
+    graph.add_node("collect_edit_evidence", collect_edit_evidence)
     graph.add_node("collect_skeleton_evidence", collect_skeleton_evidence)
     graph.add_node("propose", propose)
     graph.add_node("collect_queries", collect_queries)
@@ -3433,6 +3496,7 @@ async def run_planning_graph(
     graph.add_edge(START, "preflight")
     graph.add_conditional_edges("preflight", after_preflight)
     graph.add_conditional_edges("prepare_evidence", after_prepare)
+    graph.add_edge("collect_edit_evidence", "propose")
     graph.add_conditional_edges(
         "propose_skeleton",
         lambda state: END if state.get("outcome") else "collect_skeleton_evidence",

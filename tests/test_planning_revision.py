@@ -70,6 +70,7 @@ async def test_five_day_user_edit_starts_with_patch_and_preserves_untouched_days
         if stop["day"] in {2, 4} and stop["kind"] == "activity":
             stop.update(start_time="11:00", end_time="12:00")
     phases = []
+    walking = []
     child_started, main_working = asyncio.Event(), asyncio.Event()
     notes = (
         "只调整总统府和六朝博物馆那两天的接驳，其他日期保持原样。"
@@ -89,6 +90,8 @@ async def test_five_day_user_edit_starts_with_patch_and_preserves_untouched_days
 
     async def provider(request):
         if request.url.host != "api.deepseek.com":
+            if request.url.path.endswith("/direction/walking"):
+                walking.append(request.url.params["destination"])
             return map_response(request)
         body = json.loads(request.content)
         tools = tool_names(body)
@@ -112,6 +115,14 @@ async def test_five_day_user_edit_starts_with_patch_and_preserves_untouched_days
         assert prompt["revision_days"] == []
         if reply_from_tool is None:
             phases.append("first_patch")
+            routes = [
+                row["preview"]
+                for row in prompt["evidence_catalog"]
+                if row["id"].startswith("route_table:") and row["preview"]["day"] in {2, 4}
+            ]
+            assert [row["duration_minutes"] for row in routes] == [13, 5, 5, 5]
+            assert "121.472,31.23" not in walking
+            assert "121.474,31.23" in walking
             if scenario == "direct":
                 return reply("draft_proposal", output([replacement(edited, day) for day in [2, 4]]))
             if scenario == "conflict":
@@ -175,6 +186,22 @@ async def test_five_day_user_edit_starts_with_patch_and_preserves_untouched_days
         "requirements": req.model_dump(mode="json"),
         "places": [],
         "revision_request": notes,
+        "route_table": [
+            {
+                "origin_id": "h",
+                "destination_id": "p1",
+                "status": "map_estimate",
+                "mode": "步行",
+                "checked_modes": ["walking"],
+                "duration_minutes": 13,
+            },
+            {
+                "origin_id": "h",
+                "destination_id": "p3",
+                "status": "unknown",
+                "duration_minutes": None,
+            },
+        ],
     }
     result = await run_plan(
         req, "deepseek", settings, previous_plan=prior, transport=httpx2.MockTransport(provider)
@@ -197,6 +224,122 @@ async def test_five_day_user_edit_starts_with_patch_and_preserves_untouched_days
     assert phases == (
         ["first_patch", "child", "main", "review"] if scenario == "parallel" else ["first_patch"]
     )
+
+
+@pytest.mark.parametrize("available", [True, False])
+async def test_user_edit_can_query_new_route_before_changing_stops(available):
+    req = requirements(transport="walking")
+    original = itinerary()
+    revised = deepcopy(original)
+    revised["stops"][0].update(place_id="p1", reason="替换为已核实接驳的地点")
+    expected = revised if available else original
+    query = {
+        "kind": "route",
+        "origin_id": "o",
+        "destination_id": "p1",
+        "transport": "walking",
+        "reason": "换站前核实新接驳",
+    }
+    order = []
+
+    def provider(request):
+        if request.url.host != "api.deepseek.com":
+            if request.url.path.endswith("/direction/walking"):
+                is_alternative = request.url.params["destination"] == "121.472,31.23"
+                order.append("alternative" if is_alternative else "baseline")
+                if is_alternative and not available:
+                    return httpx2.Response(200, json={"status": "1", "route": {"paths": []}})
+            return map_response(request)
+        body = json.loads(request.content)
+        tools = tool_names(body)
+        if tools == {"initial_precheck"}:
+            return reply("initial_precheck", {"reason": "无问题", "suggestions": []})
+        prompt = json.loads(
+            next(row["content"] for row in body["messages"] if row["role"] == "user")
+        )
+        assert prompt["draft"] == original
+        if order == ["baseline"]:
+            order.append("request")
+            return reply("draft_proposal", phase_packet(prompt, original, queries=[query]))
+        assert order == ["baseline", "request", "alternative"]
+        order.append("patch")
+        evidence = next(
+            item["preview"]
+            for item in prompt["evidence_catalog"]
+            if item["id"].startswith("evidence_results:")
+        )
+        assert evidence["query"]["destination_id"] == "p1"
+        if available:
+            assert evidence["duration_minutes"] == 5
+        else:
+            assert evidence["code"] == "route_unavailable"
+        return reply("draft_proposal", phase_packet(prompt, expected, queries=[]))
+
+    result = await run_plan(
+        req,
+        "deepseek",
+        configured().model_copy(update={"assisted_planning": True, "evidence_first": True}),
+        previous_plan={
+            "itinerary": original,
+            "requirements": {**req.model_dump(mode="json"), "transport": "mixed"},
+            "places": [],
+            "revision_request": "只在可步行到达时换景点",
+            "route_table": [
+                {
+                    "origin_id": "o",
+                    "destination_id": "p0",
+                    "status": "map_estimate",
+                    "mode": "公共交通",
+                    "duration_minutes": 20,
+                }
+            ],
+        },
+        transport=httpx2.MockTransport(provider),
+    )
+    assert result["outcome"] == "ready", (result["error"], result["issues"])
+    assert result["itinerary"] == expected
+    assert order == ["baseline", "request", "alternative", "patch"]
+
+
+async def test_user_edit_with_new_date_rebuilds_skeleton_before_timing():
+    req = requirements()
+    original = itinerary()
+    request_text = "换到新的旅行日期，保留博物馆"
+    order = []
+
+    def provider(request):
+        if request.url.host != "api.deepseek.com":
+            if request.url.path.endswith("/direction/walking"):
+                order.append("route")
+            return map_response(request)
+        body = json.loads(request.content)
+        tool = body["tools"][0]["function"]["name"]
+        prompt = json.loads(body["messages"][-1]["content"])
+        if tool == "plan_skeleton":
+            assert prompt["previous_plan"]["revision_request"] == request_text
+            order.append("skeleton")
+            return reply(tool, skeleton_for(original))
+        if tool == "review_report":
+            return reply(tool, {"summary": "合成校验通过", "suggestions": []})
+        assert prompt["task"] == "first_draft"
+        assert [row["duration_minutes"] for row in prompt["skeleton_routes"]] == [5]
+        order.append("timing")
+        return reply(tool, packet(original, queries=[]))
+
+    result = await run_plan(
+        req,
+        "deepseek",
+        configured().model_copy(update={"evidence_first": True}),
+        previous_plan={
+            "itinerary": original,
+            "requirements": {**req.model_dump(mode="json"), "date": "2026-11-20"},
+            "places": [],
+            "revision_request": request_text,
+        },
+        transport=httpx2.MockTransport(provider),
+    )
+    assert result["outcome"] == "ready", (result["error"], result["issues"])
+    assert order == ["skeleton", "route", "timing"]
 
 
 @pytest.mark.parametrize(

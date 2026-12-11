@@ -595,6 +595,7 @@ def create_app(database: str | None = None, *, require_accounts: bool | None = N
                 "itinerary": itinerary,
                 "requirements": prior_requirements,
                 "places": [p for p in source.get("places", []) if p["id"] in prior_ids],
+                "route_table": source.get("route_table", []),
                 "revision_request": revision,
                 "user_facts": [
                     fact

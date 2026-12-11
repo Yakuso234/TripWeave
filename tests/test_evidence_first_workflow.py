@@ -384,6 +384,7 @@ async def test_optional_place_lookup_does_not_repeat_http_after_no_exact_match(m
             if revisions == 1:
                 assert prompt["draft"] == draft
                 assert prompt["evidence_results"] == []
+                assert [row["duration_minutes"] for row in prompt["route_table"]] == [5]
             else:
                 assert revisions == 2
                 assert prompt["evidence_results"][0]["code"] == "place_unresolved"

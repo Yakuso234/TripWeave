@@ -166,6 +166,14 @@ class RevisionEvidence:
                         for item in row["data"]
                         if isinstance(item, dict) and "id" in item
                     ]
+                if query.get("kind") == "route" and isinstance(row.get("data"), dict):
+                    preview.update(
+                        {
+                            key: row["data"][key]
+                            for key in ("mode", "duration_minutes")
+                            if key in row["data"]
+                        }
+                    )
             self.index.append({"id": ref, "preview": preview})
 
     def read(self, ids):

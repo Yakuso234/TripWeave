@@ -51,6 +51,7 @@ SKELETON_INSTRUCTIONS = (
     REQUIREMENT_POLICY
     + """
 你是旅行规划Agent。本阶段只返回行程骨架 plan_skeleton，不写任何钟点、接驳时长或完整时间表。
+已有行程因日期、天数或住宿结构变化需要重建时，参考previous_plan里的原行程与修改要求，按本次需求选站序。
 stops按每天实际游览顺序排列，每天都覆盖。只用known_places中的地点ID。保留必去、已选景点、
 visit_constraints窗口对应的日期与最低停留时长，保留固定预约为booking。酒店引用已知候选，
 手选酒店不可换，过夜日末站为该酒店，次日从酒店出发。用duration_minutes给预计停留，
@@ -87,7 +88,10 @@ SCOPED_REVISION_OUTPUT = (
 
 USER_EDIT_INSTRUCTIONS = """
 【用户主动修改已有行程】draft是修改基线。根据revision_request与新旧需求差异决定改动范围，
-只提交需要替换的日期。没有日期提示时，从地点或事项在原稿中的位置定位，由你在本轮直接提交补丁。
+只提交需要替换的日期。没有日期提示时，从地点或事项在原稿中的位置定位。
+先核对可用路线时长、开放与预约证据。依据齐全就直接提交补丁；新接驳或关键信息仍缺依据时，先提交空补丁，
+用query_requests或information_needs查相关事实。收到结果再安排具体时刻。普通未知可以按既有规则留给用户确认，
+关键路线查不到则尝试已知可行的接驳或调整站点。已核实的依据直接复用。
 保留无关日期和站内不受影响的安排。确需联动时，说明scope_reason并把联动日期一同提交。
 用户明确要求保持原样的日期填protected_days。若说只改某几天，把其余日期列入protected_days。
 只有现有证据说明确实必须改受保护日期才能完成请求时，填写scope_conflict，指出该日的具体冲突和可选做法，

@@ -681,7 +681,7 @@ function queryRecords(items, places) {
     const status=result.status || item.status;
     const cacheHit=item.cache_hit || result.cache_hit;
     const resultLabel=(cacheHit ? '复用已查结果 · ' : '')+(({ok:'已返回',success:'已返回',cached:'复用已查结果',error:'查询失败',invalid:'参数无效',budget_exhausted:'额度不足，未执行',duplicate:'复用已有结果',not_executed:'未执行'})[status] || status);
-    const phase=({skeleton_evidence:'定时前核实',first_draft:'首稿',revision:'修订',review_revision:'协商修订',evidence:'核实资料'})[item.phase] || '';
+    const phase=({skeleton_evidence:'定时前核实',user_edit_evidence:'修改前核实',first_draft:'首稿',revision:'修订',review_revision:'协商修订',evidence:'核实资料'})[item.phase] || '';
     const mealPeriod=({breakfast:'早餐',lunch:'午餐',dinner:'晚餐'})[query.meal_period];
     const mealTarget=query.meal_day && mealPeriod ? '第 '+query.meal_day+' 天'+mealPeriod : '';
     const callInfo=[mealTarget,item.model_round != null ? '模型第 '+item.model_round+' 轮' : '',phase,item.elapsed_ms != null ? item.elapsed_ms+'毫秒' : ''].filter(Boolean).join(' · ');
@@ -723,7 +723,7 @@ function semanticCheckDetails(plan) {
 function draftQueryPanel(plan) {
   const evidenceFirst = plan.planning_protocol === 'evidence_first';
   if (!evidenceFirst && plan.planning_protocol !== 'draft_first') return '';
-  const flow = evidenceFirst ? '先核实骨架的路线和关键资料，再排具体时刻。' : '先保留安排，再按结构化清单查询和修订。';
+  const flow = evidenceFirst ? '先核实路线和关键资料，再排具体时刻。' : '先保留安排，再按结构化清单查询和修订。';
   return `<section class="card usage-panel"><h2>草稿与定向查询</h2><p class="muted small">${flow}只有通过完整检查的候选可以接受。</p>${plan.draft && !plan.review?.initial && !hasUnavailableRoute(plan) ? savedDraftDetails(plan.draft,plan.places,undefined,plan.route_table) : ''}${draftUncertainties(plan)}${assistSuggestions(plan)}<details><summary>查看结构化查询记录</summary>${queryRecords(plan.query_log?.length?plan.query_log:plan.query_requests,plan.places)}</details></section>`;
 }
 function planningRunsPanel() {
