@@ -229,6 +229,22 @@ class ScopedRevision(EvidenceRequests):
     revision_batch_id: str | None = Field(default=None, max_length=80)
 
 
+class EditScopeConflict(Contract):
+    day: int = Field(ge=1, le=7, description="必须调整但用户明确要求保留的日期")
+    question: Reason
+    options: list[Reason] = Field(min_length=2, max_length=3)
+
+
+class UserEditRevision(ScopedRevision):
+    protected_days: list[Annotated[int, Field(ge=1, le=7)]] = Field(
+        max_length=7,
+        description="仅列用户明确要求保持原样的日期，含「只改某天」明确排除的日期；无则留空列表",
+    )
+    scope_conflict: EditScopeConflict | None = Field(
+        default=None, description="确须修改某个明确受保护日期时，保留草稿并请用户取舍"
+    )
+
+
 class DraftPatchError(ValueError):
     """A safe message about an output that could not be merged."""
 

@@ -381,8 +381,12 @@ async def test_optional_place_lookup_does_not_repeat_http_after_no_exact_match(m
             return reply(tool, {"summary": "合成校验通过", "suggestions": []})
         if prompt["task"] == "revision":
             revisions += 1
-            assert revisions == 1
-            assert prompt["evidence_results"][0]["code"] == "place_unresolved"
+            if revisions == 1:
+                assert prompt["draft"] == draft
+                assert prompt["evidence_results"] == []
+            else:
+                assert revisions == 2
+                assert prompt["evidence_results"][0]["code"] == "place_unresolved"
         return reply(tool, phase_packet(prompt, draft, queries=[query]))
 
     result = await run_plan(
@@ -397,7 +401,7 @@ async def test_optional_place_lookup_does_not_repeat_http_after_no_exact_match(m
         transport=httpx2.MockTransport(provider),
     )
     assert result["outcome"] == "ready", (result["error"], result["issues"])
-    assert lookups == revisions == 1
+    assert lookups == 1 and revisions == 2
     assert result["pending_place_checks"] == ["待核对展馆"]
     assert result["itinerary"] == draft
 

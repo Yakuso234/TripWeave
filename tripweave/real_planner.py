@@ -10,6 +10,7 @@ from typing import TypedDict
 import httpx2
 from langgraph.graph import END, START, StateGraph
 from openai import AsyncOpenAI
+from pydantic import ValidationError
 from pydantic_ai import Agent, ToolOutput
 from pydantic_ai.exceptions import (
     ModelConnectionError,
@@ -35,6 +36,7 @@ from .draft_contracts import (
     ScopedRevision,
     SkeletonProposal,
     UserDecisionRequest,
+    UserEditRevision,
     apply_itinerary_patch,
     check_draft_identity,
     eligible_pacing_issue,
@@ -64,7 +66,12 @@ from .planning_contracts import (
     validate_research_facts,
     validate_visit_constraints,
 )
-from .planning_prompts import SKELETON_INSTRUCTIONS, TIMED_DRAFT_EVIDENCE, planner_instructions
+from .planning_prompts import (
+    SKELETON_INSTRUCTIONS,
+    TIMED_DRAFT_EVIDENCE,
+    USER_EDIT_INSTRUCTIONS,
+    planner_instructions,
+)
 from .planning_research import research_limit, research_missing_information
 from .planning_review import (
     ReviewContractError,
@@ -962,6 +969,7 @@ class PlanningState(TypedDict, total=False):
     user_decision: dict
     check_findings: list[dict]
     revision_evidence_followup: list[dict]
+    protected_days: list[int]
 
 
 def model_context(value):
@@ -1240,6 +1248,30 @@ async def preflight_transfers(req: Requirements, data: dict, maps: MapClient) ->
     return issues
 
 
+def user_edit_base(req: Requirements, previous_plan: dict | None) -> Itinerary | None:
+    """Use a saved itinerary when its trip dates and lodging structure still fit."""
+    if not previous_plan or not previous_plan.get("revision_request"):
+        return None
+    try:
+        draft = Itinerary.model_validate(previous_plan.get("itinerary"))
+    except ValidationError:
+        return None
+    old = previous_plan.get("requirements") or {}
+    nights = old.get("nights")
+    if nights is None:
+        nights = old.get("days", req.days) - 1 if old.get("days") else req.hotel_nights
+    if (
+        old.get("days", req.days) != req.days
+        or str(old.get("date", req.date)) != req.date.isoformat()
+        or nights != req.hotel_nights
+        or any(stop.day > req.days for stop in draft.stops)
+        or bool(draft.hotel_id) != bool(req.hotel_nights)
+        or (req.hotel_id and req.hotel_nights and req.hotel_id != draft.hotel_id)
+    ):
+        return None
+    return draft
+
+
 async def run_planning_graph(
     agent: Agent,
     req: Requirements,
@@ -1262,10 +1294,19 @@ async def run_planning_graph(
     # This in-process snapshot survives a node exception so a failed draft can
     # be stored with the candidate result. It is not a LangGraph checkpoint.
     progress = {} if progress is None else progress
+    edit_base = None if continuation else user_edit_base(req, previous_plan)
+    trip_days = set(range(1, req.days + 1))
 
     def record(update):
         progress.update(update)
         return update
+
+    def check_protected_days(candidate, days):
+        if edit_base is not None and (
+            [stop for stop in candidate.stops if stop.day in days]
+            != [stop for stop in edit_base.stops if stop.day in days]
+        ):
+            raise DraftPatchError("修改涉及用户明确要求保留的日期，已保留上一份草稿。")
 
     executor = None
     assist = (
@@ -1495,6 +1536,8 @@ async def run_planning_graph(
                 initial["evidence_revision_days"] = sorted(
                     {f["day"] for f in continuation.new_facts}
                 )
+        elif edit_base is not None and not issues:
+            initial.update(candidate=edit_base, planning_phase="revision")
         return record(initial)
 
     async def prepare_evidence(_: PlanningState) -> dict:
@@ -1787,8 +1830,8 @@ async def run_planning_graph(
                 "查询清单可指定交通方式或查备选线路；核对已知不足的路段，再决定时刻和站点。"
                 "路线查不到时换走法、调整时间或换站，并核实新路线。未知耗时不能视为已通过。"
             )
-        # Local repairs use day replacements. When the scope is unknown, the
-        # model can still return a new complete draft.
+        # Repairs use evidence days as hints. An explicit edit always uses a
+        # patch, including when the model must infer the dates from the request.
         issues = state.get("issues", [])
         affected = [
             set(
@@ -1802,13 +1845,20 @@ async def run_planning_graph(
         days = set()
         if (
             phase == "revision"
-            and all(group and group <= set(range(1, req.days + 1)) for group in affected)
+            and all(group and group <= trip_days for group in affected)
             and (not state.get("facts_updated") or evidence_days is not None)
         ):
             days = set(evidence_days or ()).union(*affected)
-        if days:
+        scoped = bool(days) or edit_base is not None
+        if scoped:
             prompt["revision_days"] = sorted(days)
             prompt["hotel_revision_days"] = sorted(hotel_revision_days(req))
+        if edit_base is not None:
+            prompt["original_requirements"] = (previous_plan or {}).get("requirements")
+            prompt["protected_days"] = state.get("protected_days", [])
+            output_contract = UserEditRevision
+        else:
+            output_contract = ScopedRevision if scoped else DraftProposal
         batch = None
         if phase == "revision" and settings.evidence_first and assist:
             prompt["revision_evidence_followup"] = state.get("revision_evidence_followup", [])
@@ -1832,12 +1882,13 @@ async def run_planning_graph(
                     json.dumps(
                         batch.evidence.compact(prompt) if batch else prompt, ensure_ascii=False
                     ),
-                    instructions=planner_instructions(phase, scoped=bool(days))
+                    instructions=planner_instructions(phase, scoped=scoped)
+                    + (USER_EDIT_INSTRUCTIONS if edit_base is not None else "")
                     + (TIMED_DRAFT_EVIDENCE if skeleton else "")
                     + (PLANNER_ASSIST_INSTRUCTIONS if assist else "")
                     + (REVISION_DISPATCH_INSTRUCTIONS if batch else ""),
                     output_type=ToolOutput(
-                        ScopedRevision if days else DraftProposal,
+                        output_contract,
                         name="draft_proposal",
                         strict=False,
                     ),
@@ -1867,11 +1918,12 @@ async def run_planning_graph(
                 item["planner_decision_reason"] = output.check_decision_reason
         if isinstance(output, ScopedRevision):
             try:
+                allowed_days = days or trip_days
                 extra = linked_revision_days(
                     req,
                     base,
                     output.patch,
-                    days,
+                    allowed_days,
                     output.scope_reason,
                     output.additional_revision_days,
                 )
@@ -1895,13 +1947,40 @@ async def run_planning_graph(
                                 "scope_expansion_pending": True,
                             }
                         )
-                candidate = apply_itinerary_patch(req, base, output.patch, days | extra)
+                candidate = apply_itinerary_patch(req, base, output.patch, allowed_days | extra)
             except DraftPatchError as exc:
                 return record({"outcome": "incomplete", "error": str(exc)})
         else:
             candidate = output.draft
         previous = replacement_baseline or state.get("candidate") or skeleton
         candidate = carry_closed_visit_replacements(candidate, previous)
+        protected_days = set(state.get("protected_days", []))
+        if isinstance(output, UserEditRevision):
+            protected_days.update(output.protected_days)
+            try:
+                if protected_days - trip_days:
+                    raise DraftPatchError("保留日期超出本次行程，已保留上一份草稿。")
+                check_protected_days(candidate, protected_days)
+                if conflict := output.scope_conflict:
+                    if (
+                        conflict.day not in protected_days
+                        or candidate != source_draft
+                        or output.query_requests
+                        or output.information_needs
+                    ):
+                        raise DraftPatchError("请保留当前草稿，并指出确需调整的受保护日期。")
+                    update = record(
+                        {
+                            "outcome": "needs_user_decision",
+                            "error": None,
+                            "protected_days": sorted(protected_days),
+                            "user_decision": conflict.model_dump(mode="json"),
+                        }
+                    )
+                    await save_draft({**state, **update}, phase)
+                    return update
+            except DraftPatchError as exc:
+                return record({"outcome": "incomplete", "error": str(exc)})
         visit_proposals = output.required_visit_exceptions
         issues = draft_issues(candidate, visit_proposals)
         visit_exemptions = {
@@ -1952,6 +2031,7 @@ async def run_planning_graph(
             "facts_updated": False,
             "evidence_revision_days": None,
             "scope_expansion_pending": False,
+            "protected_days": sorted(protected_days),
             "revision_evidence_followup": (
                 batch.approved_followup(output, revision_followups_seen) if batch else []
             ),
@@ -3140,6 +3220,7 @@ async def run_planning_graph(
                 **review_context(state),
                 "revision_days": sorted({p.day for s in report.suggestions for p in s.positions}),
                 "hotel_revision_days": sorted(hotel_revision_days(req)),
+                "protected_days": state.get("protected_days", []),
             }
         )
         validate_response(response, report)
@@ -3173,6 +3254,10 @@ async def run_planning_graph(
         identity_issues = []
         if revised is not None:
             revised = carry_closed_visit_replacements(revised, original)
+            try:
+                check_protected_days(revised, set(state.get("protected_days", [])))
+            except DraftPatchError as exc:
+                raise ReviewContractError(str(exc)) from None
             identity_issues = draft_issues(
                 revised, state.get("required_visit_exception_proposals", [])
             )

@@ -80,10 +80,19 @@ REVISION_OUTPUT = "修订阶段输出DraftProposal：完整draft、query_request
 SCOPED_REVISION_OUTPUT = (
     "局部修订返回patch、query_requests、information_needs和assumptions。patch.days只列要替换的日期，"
     "每项给该日完整stops；只补查询可返回空days。其他日期由程序保留。"
-    "默认修改revision_days。确有跨天联动时，把所有需要改动的日期一起提交到patch.days，"
+    "revision_days非空时以其为修改起点。确有跨天联动时，把所有需要改动的日期一起提交到patch.days，"
     "用scope_reason说明为何要同时改这些日期。更换自动酒店时完整提交hotel_revision_days中的受影响日期。"
     "地图和研究请求仍通过清单提交。\n"
 )
+
+USER_EDIT_INSTRUCTIONS = """
+【用户主动修改已有行程】draft是修改基线。根据revision_request与新旧需求差异决定改动范围，
+只提交需要替换的日期。没有日期提示时，从地点或事项在原稿中的位置定位，由你在本轮直接提交补丁。
+保留无关日期和站内不受影响的安排。确需联动时，说明scope_reason并把联动日期一同提交。
+用户明确要求保持原样的日期填protected_days。若说只改某几天，把其余日期列入protected_days。
+只有现有证据说明确实必须改受保护日期才能完成请求时，填写scope_conflict，指出该日的具体冲突和可选做法，
+此时提交空补丁及空查询清单，保留当前草稿让用户决定。不能为了补全餐饮、润色或顺手优化而扩大范围。
+"""
 
 REVISION_INSTRUCTIONS = """你是旅行规划Agent，按本次需求和已获取证据提出方案，不执行预约、订房、支付或其他副作用。
 {output_contract}结合全程安排防止跨天冲突。手选酒店不得替换。
@@ -104,7 +113,7 @@ selected_attraction_research和planning_facts是带来源/日期的参考，网�
 研究回流后结合原需求和全程草稿修订；仍未知如实说明，不能假设全天开放。草稿错误不等于用户需求无解；两项硬条件矛盾或关键事实不足时指出具体问题，不能伪造满足。
 """
 
-REVIEW_RESPONSE_INSTRUCTIONS = """使用respond_to_review输出合同逐项修订或解释拒绝，遵守本轮提供的协商说明。
+REVIEW_RESPONSE_INSTRUCTIONS = """使用respond_to_review输出合同逐项修订或解释拒绝，遵守本轮提供的协商说明。protected_days中的安排保持原样。
 结合当前草稿与已核实证据回应。仅引用已知地点ID，保留必去景点、必要停留、正餐和明确休息，遵守预约与手选酒店要求。过夜日以所选酒店收尾，末站kind为hotel。修改站点时遵循以下时间规则。
 """
 

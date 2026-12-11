@@ -82,6 +82,8 @@ def phase_packet(context, plan, **kwargs):
     payload = packet(plan, **kwargs)
     if "revision_days" in context:
         payload["patch"] = day_patch(context, payload.pop("draft"))
+    if "protected_days" in context:
+        payload["protected_days"] = context["protected_days"]
     return payload
 
 

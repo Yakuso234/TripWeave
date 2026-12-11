@@ -18,6 +18,187 @@ def replacement(draft, day):
     return {"day": day, "stops": [stop for stop in draft["stops"] if stop["day"] == day]}
 
 
+@pytest.mark.parametrize("scenario", ["direct", "parallel", "conflict", "outside_scope"])
+async def test_five_day_user_edit_starts_with_patch_and_preserves_untouched_days(scenario):
+    req = requirements(
+        days=5,
+        nights=4,
+        hotel_id="h",
+        booking_query="上海博物馆",
+        booking_day=3,
+        booking_start="10:00",
+        booking_end="11:00",
+    )
+    original = itinerary(days=5)
+    original["hotel_id"] = "h"
+    original["stops"][2].update(place_id="b", kind="booking")
+    original["stops"][1]["title"] = "总统府"
+    original["stops"][3]["title"] = "六朝博物馆"
+    original["stops"].extend(
+        [
+            {
+                "day": day,
+                "place_id": "h",
+                "kind": "hotel",
+                "start_time": "18:00",
+                "end_time": "18:30",
+                "title": "",
+                "reason": "回酒店",
+            }
+            for day in range(1, 5)
+        ]
+    )
+    original["stops"].extend(
+        {
+            "day": 5,
+            "place_id": place,
+            "kind": kind,
+            "start_time": start,
+            "end_time": end,
+            "title": "",
+            "reason": "末日行李和返站",
+        }
+        for place, kind, start, end in (
+            ("h", "luggage_dropoff", "09:00", "09:10"),
+            ("h", "luggage_pickup", "15:30", "15:45"),
+            ("o", "departure", "17:30", "18:00"),
+        )
+    )
+    original["stops"].sort(key=lambda stop: (stop["day"], stop["start_time"]))
+    edited = deepcopy(original)
+    for stop in edited["stops"]:
+        if stop["day"] in {2, 4} and stop["kind"] == "activity":
+            stop.update(start_time="11:00", end_time="12:00")
+    phases = []
+    child_started, main_working = asyncio.Event(), asyncio.Event()
+    notes = (
+        "只调整总统府和六朝博物馆那两天的接驳，其他日期保持原样。"
+        if scenario == "direct"
+        else "只改第2、4天的接驳，其他日期保持原样。"
+    )
+
+    def output(days, **extra):
+        return {
+            "patch": {"days": days},
+            "protected_days": [1, 3, 5],
+            "query_requests": [],
+            "information_needs": [],
+            "assumptions": [],
+            **extra,
+        }
+
+    async def provider(request):
+        if request.url.host != "api.deepseek.com":
+            return map_response(request)
+        body = json.loads(request.content)
+        tools = tool_names(body)
+        messages = body["messages"]
+        prompt = json.loads(next(row["content"] for row in messages if row["role"] == "user"))
+        reply_from_tool = next(
+            (json.loads(row["content"]) for row in reversed(messages) if row["role"] == "tool"),
+            None,
+        )
+        if tools == {"initial_precheck"}:
+            return reply("initial_precheck", {"reason": "无问题", "suggestions": []})
+        if tools == {"revision_patch"}:
+            phases.append("child")
+            assert prompt["task"]["days"] == [4]
+            child_started.set()
+            await asyncio.wait_for(main_working.wait(), 2)
+            return reply("revision_patch", {"days": [replacement(edited, 4)], "reason": "调整接驳"})
+        assert "draft_proposal" in tools
+        assert prompt["task"] == "revision" and prompt["previous_plan"] is None
+        assert prompt["draft"] == original and prompt["revision_request"] == notes
+        assert prompt["revision_days"] == []
+        if reply_from_tool is None:
+            phases.append("first_patch")
+            if scenario == "direct":
+                return reply("draft_proposal", output([replacement(edited, day) for day in [2, 4]]))
+            if scenario == "conflict":
+                return reply(
+                    "draft_proposal",
+                    output(
+                        [],
+                        scope_conflict={
+                            "day": 5,
+                            "question": "若改用新交通安排，第5天必须提前取行李，可接受吗？",
+                            "options": ["保持第5天，放弃这项调整", "允许提前取行李"],
+                        },
+                    ),
+                )
+            if scenario == "outside_scope":
+                modified = replacement(edited, 5)
+                modified["stops"][-1]["reason"] = "用户未要求修改的返站安排"
+                return reply("draft_proposal", output([modified], scope_reason="同时调整返站"))
+            return reply(
+                "assign_revision",
+                {
+                    "task": {
+                        "days": [4],
+                        "objective": "调整第四天接驳",
+                        "preserve": ["保留住宿"],
+                        "effort": "low",
+                        "evidence_ids": [],
+                    }
+                },
+                1,
+            )
+        if reply_from_tool["status"] == "started":
+            await asyncio.wait_for(child_started.wait(), 2)
+            phases.append("main")
+            main_working.set()
+            return reply(
+                "collect_revision_proposals",
+                {
+                    "direct_patch": {
+                        "days": [replacement(edited, 2)],
+                    }
+                },
+                2,
+            )
+        assert reply_from_tool["status"] == "review"
+        assert reply_from_tool["draft"] == edited
+        phases.append("review")
+        return reply(
+            "draft_proposal", output([], revision_batch_id=reply_from_tool["revision_batch_id"]), 3
+        )
+
+    settings = configured().model_copy(
+        update={
+            "assisted_planning": True,
+            "evidence_first": True,
+            "max_requests": 18,
+        }
+    )
+    prior = {
+        "itinerary": original,
+        "requirements": req.model_dump(mode="json"),
+        "places": [],
+        "revision_request": notes,
+    }
+    result = await run_plan(
+        req, "deepseek", settings, previous_plan=prior, transport=httpx2.MockTransport(provider)
+    )
+    if scenario in {"conflict", "outside_scope"}:
+        assert result["draft"] == original
+        assert result["outcome"] == (
+            "needs_user_decision" if scenario == "conflict" else "incomplete"
+        )
+        if scenario == "conflict":
+            assert result["user_decision"]["day"] == 5
+        else:
+            assert "明确要求保留" in result["error"]
+    else:
+        assert result["outcome"] == "ready", (result["error"], result["issues"])
+        assert result["itinerary"] == edited
+        assert all(
+            replacement(result["itinerary"], day) == replacement(original, day) for day in (1, 3, 5)
+        )
+    assert phases == (
+        ["first_patch", "child", "main", "review"] if scenario == "parallel" else ["first_patch"]
+    )
+
+
 @pytest.mark.parametrize(
     "followup", ["none", "existing", "external", "invalid_scope", "invalid_time"]
 )

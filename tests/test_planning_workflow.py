@@ -1298,6 +1298,9 @@ def test_ordinary_revision_preserves_ticket_confirmation_only_for_same_slot(
             (tool,) = names
             assert user_fact_entries(supplied, req)[0] in context["evidence"].values()
             return completion(tool, {"reason": "已核对用户提供的场次", "suggestions": []}, 1)
+        assert context["task"] == "revision"
+        assert context["draft"] == original
+        assert context["revision_days"] == []
         assert context["planning_facts"] == user_fact_entries(supplied, req)
         return completion("draft_proposal", phase_packet(context, revised), 1)
 
