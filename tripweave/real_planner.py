@@ -67,6 +67,7 @@ from .planning_contracts import (
     validate_visit_constraints,
 )
 from .planning_prompts import (
+    REVISION_ROUTE_COMPARISON,
     SKELETON_INSTRUCTIONS,
     TIMED_DRAFT_EVIDENCE,
     USER_EDIT_INSTRUCTIONS,
@@ -84,7 +85,14 @@ from .planning_review import (
 from .planning_revision import REVISION_DISPATCH_INSTRUCTIONS, RevisionBatch
 from .query_executor import MAX_BATCH_QUERIES, QueryExecutor, query_key
 from .research_evidence import FIELD_NAMES, diagnostic, usable_research_fact
-from .route_evidence import hotel_comparisons, hotel_shortlist, planned_legs, route_table
+from .route_evidence import (
+    hotel_comparisons,
+    hotel_shortlist,
+    planned_legs,
+    reconcile_estimated_arrivals,
+    route_table,
+)
+from .route_tradeoff import path_minutes, shortlist_tradeoff
 from .settings import Settings
 
 
@@ -939,6 +947,7 @@ async def schedule(req: Requirements, data: dict, maps: MapClient) -> Itinerary:
 class PlanningState(TypedDict, total=False):
     candidate: Itinerary
     skeleton: SkeletonProposal
+    route_tradeoff: dict
     planning_protocol: str
     issues: list[dict]
     messages: list[ModelMessage]
@@ -969,7 +978,7 @@ class PlanningState(TypedDict, total=False):
     user_decision: dict
     check_findings: list[dict]
     revision_evidence_followup: list[dict]
-    edit_waiting_for_routes: bool
+    waiting_for_route_evidence: bool
     protected_days: list[int]
 
 
@@ -1344,10 +1353,11 @@ async def run_planning_graph(
     research_attempts = dict(continuation.search_attempts) if continuation else {}
     reused_sources = set()
     informed_limits = {fact_key(item): item for item in continuation.limits} if continuation else {}
-    carried_user_facts = (previous_plan or {}).get("user_facts", [])
+    saved_plan = previous_plan or {}
+    carried_facts = saved_plan.get("research_facts", saved_plan.get("user_facts", []))
     supplied_keys = {
         fact_key(fact)
-        for fact in (continuation.facts if continuation else carried_user_facts)
+        for fact in (continuation.facts if continuation else carried_facts)
         if fact.get("evidence_status") == "user_reported"
     }
 
@@ -1511,7 +1521,7 @@ async def run_planning_graph(
             "planning_phase": "first_draft",
             "assumptions": [],
             "research_rounds": 0,
-            "research_facts": carried_user_facts,
+            "research_facts": carried_facts,
             "research_diagnostics": [],
             "research_requests": [],
             "research_sources": (
@@ -1592,7 +1602,8 @@ async def run_planning_graph(
         if previous_plan and previous_plan.get("revision_request"):
             for place in previous_plan["places"]:
                 maps.places.setdefault(place["id"], place)
-            data["planning_facts"] = carried_user_facts
+            data["planning_facts"] = carried_facts
+            data["unconfirmed_openings"] = previous_plan.get("unconfirmed_openings", [])
         if continuation:
             for place in continuation.places:
                 maps.places.setdefault(place["id"], place)
@@ -1707,6 +1718,7 @@ async def run_planning_graph(
             if not issues:
                 launch_assist(skeleton.assist_requests, skeleton, {})
                 return record({"skeleton": skeleton, "planning_protocol": "evidence_first"})
+            trace.append({"event": "skeleton_validation", "issues": issues})
         return record(
             {"issues": issues, "outcome": "incomplete", "error": "未取得满足已知要求的行程骨架。"}
         )
@@ -1784,6 +1796,8 @@ async def run_planning_graph(
                     hotel_comparisons=hotel_comparisons(req, skeleton, data["hotels"], maps.cache),
                     instruction="依据已查的路线和资料，提交第一份带具体时刻的完整行程。",
                 )
+                if state.get("route_tradeoff"):
+                    prompt["route_tradeoff"] = state["route_tradeoff"]
         elif continuation:
             prompt["instruction"] += (
                 "从当前候选草稿接续。planning_facts中user_reported是用户对指定地点及日期提供的资料，"
@@ -1892,6 +1906,11 @@ async def run_planning_graph(
                     ),
                     instructions=planner_instructions(phase, scoped=scoped)
                     + (USER_EDIT_INSTRUCTIONS if edit_base is not None else "")
+                    + (
+                        REVISION_ROUTE_COMPARISON
+                        if phase == "revision" and settings.evidence_first
+                        else ""
+                    )
                     + (TIMED_DRAFT_EVIDENCE if skeleton else "")
                     + (PLANNER_ASSIST_INSTRUCTIONS if assist else "")
                     + (REVISION_DISPATCH_INSTRUCTIONS if batch else ""),
@@ -2043,10 +2062,18 @@ async def run_planning_graph(
             "revision_evidence_followup": (
                 batch.approved_followup(output, revision_followups_seen) if batch else []
             ),
-            "edit_waiting_for_routes": (
-                isinstance(output, UserEditRevision)
+            "waiting_for_route_evidence": (
+                phase == "revision"
                 and candidate == source_draft
-                and any(query.kind == "route" for query in output.query_requests)
+                and any(
+                    query.kind == "route"
+                    and (
+                        isinstance(output, UserEditRevision)
+                        or settings.evidence_first
+                        and query.purpose == "route_comparison"
+                    )
+                    for query in output.query_requests
+                )
             ),
             "outcome": None,
             "planning_phase": phase,
@@ -2509,6 +2536,59 @@ async def run_planning_graph(
             }
         )
 
+    async def measure_skeleton_tradeoff(skeleton, phase):
+        if any(getattr(q, "purpose", None) == "route_comparison" for q in skeleton.query_requests):
+            trace.append({"event": "route_tradeoff", "status": "model_requested"})
+            return {}, []
+        fixed = {p["id"] for p in data.get("constrained_places", {}).values()}
+        if booking := data.get("booking"):
+            fixed.add(booking["id"])
+        # A stop named in free text may also represent a commitment.
+        places = known_places()
+        fixed.update(p["id"] for p in places.values() if p.get("name") and p["name"] in req.notes)
+        budget = 3
+        if maps.max_calls is not None:
+            calls_per_leg = 2 if req.transport == "mixed" else 1
+            budget = min(budget, max(0, maps.max_calls - maps.calls) // calls_per_leg)
+        choice = shortlist_tradeoff(
+            req,
+            skeleton,
+            data["origin"]["id"],
+            places,
+            maps.cache,
+            required={p["id"] for p in data["must_visit"]},
+            fixed=fixed,
+            query_budget=budget,
+        )
+        if choice is None:
+            trace.append({"event": "route_tradeoff", "status": "no_eligible_candidate"})
+            return {}, []
+        packet, missing = choice
+        queries = [
+            {
+                "kind": "route",
+                "origin_id": start,
+                "destination_id": end,
+                "transport": req.transport,
+                "purpose": "route_comparison",
+                "reason": f"比较第{packet['day']}天同一起终点的两种走法",
+            }
+            for start, end in missing
+        ]
+        coverage = await executor.execute(queries, phase=phase, model_round=usage.requests)
+        alternative = path_minutes(packet["alternative_path"], maps.cache, req.transport)
+        packet["alternative_minutes"] = alternative
+        trace.append(
+            {
+                "event": "route_tradeoff",
+                **packet,
+                "query_count": len(queries),
+                "status": "measured" if alternative is not None else "unavailable",
+            }
+        )
+        log = [{**row, "requested_by": "route_tradeoff"} for row in coverage["results"]]
+        return packet if alternative is not None else {}, log
+
     async def collect_skeleton_evidence(state: PlanningState) -> dict:
         skeleton = state["skeleton"]
         phase = "skeleton_evidence"
@@ -2521,6 +2601,7 @@ async def run_planning_graph(
             skeleton, phase, {"results": results, "new_information": False}
         )
         data["pending_route_checks"] = sorted(unavailable_route_pairs(results))
+        tradeoff, comparison_results = await measure_skeleton_tradeoff(skeleton, phase)
         raw_request = None
         research_needs = []
         if skeleton.information_needs:
@@ -2530,7 +2611,8 @@ async def run_planning_graph(
             research_needs = researchable_needs(raw_request.needs, [])
         return record(
             {
-                "query_log": results,
+                "route_tradeoff": tradeoff,
+                "query_log": results + comparison_results,
                 "evidence_results": results,
                 "research_requests": [raw_request.model_dump(mode="json")] if raw_request else [],
                 "information_request": PlanningInformationRequest(
@@ -2631,6 +2713,26 @@ async def run_planning_graph(
                 await compare_automatic_hotels(draft, state["planning_phase"], result)
         results = result["results"]
         log = state.get("query_log", []) + results
+        if (
+            not previous_plan
+            and continuation is None
+            and not light_issues
+            and not state["issues"]
+            and state["review"]["status"] == "pending"
+        ):
+            draft, corrections = reconcile_estimated_arrivals(
+                req, draft, data["origin"]["id"], maps.cache, state.get("assumptions", [])
+            )
+            if corrections:
+                trace.append(
+                    {
+                        "event": "transfer_arrivals_corrected",
+                        "phase": state["planning_phase"],
+                        "legs": corrections,
+                        "detail": f"已按地图用时校正{len(corrections)}段抵达时刻，休息和活动照原时刻执行。",
+                    }
+                )
+                state = {**state, "candidate": draft}
         pending = {tuple(pair) for pair in data.get("pending_route_checks", [])}
         if not light_issues:
             pending.update(unavailable_route_pairs(results))
@@ -2650,17 +2752,18 @@ async def run_planning_graph(
         trip_wide_decision = any(
             query_key(query) not in remaining_route_keys for query in legacy_initial_missing
         )
-        edit_route_answer = False
+        route_answer = False
         for item in results if not light_issues else []:
             query = item["query"]
             kind = query["kind"]
             if (
-                state.get("edit_waiting_for_routes")
+                state.get("waiting_for_route_evidence")
                 and kind == "route"
+                and (edit_base is not None or query.get("purpose") == "route_comparison")
                 and item.get("new_information")
                 and not item.get("requested_by")
             ):
-                edit_route_answer = True
+                route_answer = True
             if settings.evidence_first and item.get("code") == "place_unresolved":
                 key = query_key(query)
                 if key in reported_unresolved_places:
@@ -2786,10 +2889,11 @@ async def run_planning_graph(
         count = repeated.get(fingerprint, 0)
         repeated[fingerprint] = count + 1
         update = {
+            "candidate": draft,
             "evidence_results": results,
             "query_log": log,
             "issues": issues,
-            "facts_updated": trip_wide_decision or bool(decision_days) or edit_route_answer,
+            "facts_updated": trip_wide_decision or bool(decision_days) or route_answer,
             "evidence_revision_days": None if trip_wide_decision else sorted(decision_days),
             "outcome": None,
             "light_check_failed": bool(light_issues),
@@ -2818,7 +2922,7 @@ async def run_planning_graph(
             not request
             and not light_issues
             and not update["outcome"]
-            and (issues or update["facts_updated"])
+            and (issues or trip_wide_decision or decision_days)
         ):
             update["check_findings"] = await check_semantics(state, [], check_purpose=True)
         record(update)

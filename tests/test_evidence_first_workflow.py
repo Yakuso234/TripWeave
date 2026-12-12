@@ -45,6 +45,64 @@ def skeleton_for(plan):
     }
 
 
+async def test_skeleton_compares_optional_route_before_timing():
+    order = []
+    alternative = itinerary()
+    alternative["stops"][0]["place_id"] = "p1"
+    query = {
+        "kind": "route",
+        "origin_id": "o",
+        "destination_id": "p1",
+        "transport": "walking",
+        "purpose": "route_comparison",
+        "reason": "第1天换到p1，比较出发点至首站的步行",
+    }
+
+    def provider(request):
+        if request.url.host != "api.deepseek.com":
+            if "/direction/" in request.url.path:
+                is_alternative = request.url.params["destination"] == "121.472,31.23"
+                order.append("alternative" if is_alternative else "baseline")
+                return httpx2.Response(
+                    200,
+                    json={
+                        "status": "1",
+                        "route": {
+                            "paths": [
+                                {"duration": "300" if is_alternative else "1200", "distance": "500"}
+                            ]
+                        },
+                    },
+                )
+            return map_response(request)
+        body = json.loads(request.content)
+        tool = body["tools"][0]["function"]["name"]
+        prompt = json.loads(body["messages"][-1]["content"])
+        order.append(tool)
+        if tool == "plan_skeleton":
+            return reply(tool, {**skeleton(), "query_requests": [query]})
+        if tool == "draft_proposal":
+            assert prompt["skeleton_routes"][0]["duration_minutes"] == 20
+            result = next(
+                item for item in prompt["evidence_results"] if item["query"].get("purpose")
+            )
+            assert result["query"] == query
+            assert result["data"]["duration_minutes"] == 5
+            return reply(tool, packet(alternative, queries=[]))
+        assert tool == "review_report"
+        return reply(tool, {"summary": "合成校验通过", "suggestions": []})
+
+    result = await run_plan(
+        requirements(transport="walking"),
+        "deepseek",
+        configured().model_copy(update={"evidence_first": True}),
+        transport=httpx2.MockTransport(provider),
+    )
+    assert result["outcome"] == "ready", result["issues"]
+    assert result["itinerary"] == alternative
+    assert order == ["plan_skeleton", "baseline", "alternative", "draft_proposal", "review_report"]
+
+
 @pytest.mark.parametrize("scenario", ["rain", "unavailable", "outside_forecast_window"])
 async def test_weather_reaches_existing_planner_calls_by_trip_date(monkeypatch, scenario):
     monkeypatch.delenv("TRIPWEAVE_EVIDENCE_FIRST")

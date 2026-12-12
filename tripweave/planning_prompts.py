@@ -32,7 +32,7 @@ TIMING_RULES = (
     ROUTE_STOPS_RULE
     + "\n"
     + """【时间字段】所有时间均为目的地当地时间。stop.start_time是本站活动开始时刻，stop.end_time是本站活动结束时刻。结束晚于开始，站点活动不能重叠。上一站结束时刻是下一段最早出发时间。
-每站填写transfer。transfer.departure_time是从上一站或当日起点出发的时刻。transfer.arrival_time是抵达本站的时刻，须留足地图耗时。出发前的休息填rest_before，安排在上一站结束与出发之间。抵达后的休息填rest_after，安排在抵达与活动开始之间。休息填写每段start_time/end_time，无休息时填空列表。
+每站填写transfer。transfer.departure_time是从上一站或当日起点出发的时刻。transfer.arrival_time是抵达本站的时刻，须留足地图耗时。用户指定抵达时刻、到达截止或班次要求时标arrival_locked=true。普通估算可用站前空档校正，已安排的休息和活动时刻保持原样。出发前的休息填rest_before，安排在上一站结束与出发之间。抵达后的休息填rest_after，安排在抵达与活动开始之间。休息填写每段start_time/end_time，无休息时填空列表。
 例如14:00出发，步行28分钟，14:28抵达并休息到14:35，之后开始参观。arrival_time填14:28，stop.start_time填14:35。交通、休息和实际余量各自计算。buffer_minutes仅填写建议值，程序按时序计算实际余量，普通低于5分钟只提示。备注引用已给出的时间字段。酒店end_time表示当日活动收尾，不用23:59表示过夜。
 """
 )
@@ -58,6 +58,9 @@ visit_constraints窗口对应的日期与最低停留时长，保留固定预约
 在rationale简短写明正餐、休息或选景取舍。正餐可先用附近区域作为锚点，不声称该地点供餐。
 优先围绕必去和固定预约选同片区地点，减少折返，轻松行程可少选可选点。
 程序会查本骨架的全部相邻路段，无需重复提交；真正影响安排的餐饮候选可通过query_requests请求。
+若预判有明显折返或预约前衔接紧张，可在同一轮提出一个同日调序或替换可选站点的备选。
+把备选缺证据的路段写入query_requests，purpose填route_comparison，各段reason写同一个「第几天、备选站序、比较原因」。
+查询覆盖调整段前后的接驳，保留用户必去与固定预约。没有明确取舍就直接提交骨架。
 附近餐饮查询用meal_day和meal_period（breakfast/lunch/dinner）标记目标日期和餐次，place_id是搜索中心。
 information_needs仅列这批activity/booking站点会影响安排的开放和预约问题，优先用户明确要求核对的资料。
 开放时间未知时可先查，也可在对应opening_hours需求中填defer_opening_to_user=true，交用户出发前确认。待确认期间可按保留该站继续排程；具体时刻和换站由排时阶段结合已查证据处理。
@@ -75,6 +78,18 @@ TIMED_DRAFT_EVIDENCE = """
 research_limits核对营业、入场和预约。已查路线直接用，避免再请求。不要在说明里复制一套时刻或交通数字，
 页面会展示结构化数据。证据影响安排时可换自动酒店或调整可选点，尽量复用有据路线；
 如果调整新增必要路线，只补变化的路段。保留用户必去、固定预约及正餐休息。未核实内容如实标明。
+有route_comparison时，用skeleton_routes和evidence_results比较两种走法的完整接驳、预约时窗和体验，再选一个排时。
+route_tradeoff给出同日同起终点的两种实测走法与原全天交通。swap_visits保留两个景点，omit_optional会少游一个景点。
+结合兴趣、拟停留时长和开放时段决定是否采用；值得多走就保留，在相关站点简短说明取舍。两方案都只覆盖所列路段，换餐厅等改动须核实新接驳。
+备选关键路段仍无证据时，优先用已核实的走法。
+"""
+
+REVISION_ROUTE_COMPARISON = """
+若本次修订确实涉及明显折返或预约前的交通取舍，可在改动范围内比较一个备选站序或可选站点。
+保留必去和固定预约。缺路线证据时保持当前行程，先用query_requests补查变化路段，purpose填route_comparison，
+各段reason写同一个「第几天、备选站序、比较原因」，包含调整段前后的接驳。
+收到结果后结合用时、预约时窗和游玩体验，决定保留或调整。同一取舍只比较一次，证据不足就优先选择已核实的走法。
+已有足够证据或改动与路线无关时直接修订。
 """
 
 REVISION_OUTPUT = "修订阶段输出DraftProposal：完整draft、query_requests查询清单、information_needs关键缺口、assumptions暂定事项。地图和研究请求仍通过清单提交。\n"
@@ -89,6 +104,7 @@ SCOPED_REVISION_OUTPUT = (
 USER_EDIT_INSTRUCTIONS = """
 【用户主动修改已有行程】draft是修改基线。根据revision_request与新旧需求差异决定改动范围，
 只提交需要替换的日期。没有日期提示时，从地点或事项在原稿中的位置定位。
+同一地点同一日期已有营业、最晚入场或预约结论时直接沿用，换馆换日或有新信息冲突时再核实。
 先核对可用路线时长、开放与预约证据。依据齐全就直接提交补丁；新接驳或关键信息仍缺依据时，先提交空补丁，
 用query_requests或information_needs查相关事实。收到结果再安排具体时刻。普通未知可以按既有规则留给用户确认，
 关键路线查不到则尝试已知可行的接驳或调整站点。已核实的依据直接复用。

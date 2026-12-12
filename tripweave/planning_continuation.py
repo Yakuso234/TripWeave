@@ -10,7 +10,7 @@ from pydantic import Field, model_validator
 from .domain import Itinerary, Requirements
 from .planning_contracts import Clock, Contract, PlaceId, TimeWindow
 from .query_executor import query_key
-from .research_evidence import carry_research_fact, reservation_value
+from .research_evidence import carry_research_fact, reservation_value, usable_research_fact
 
 
 class FactScope(Contract):
@@ -69,6 +69,46 @@ def fact_key(fact):
 def stored_fact_key(fact):
     key = fact_key(fact)
     return (*key, fact.get("start_time")) if key[2] == "ticket_availability" else key
+
+
+def saved_edit_evidence(req, source, place_ids):
+    def applies(row):
+        day = row.get("day")
+        return (
+            row.get("place_id") in place_ids
+            and type(day) is int
+            and 1 <= day <= req.days
+            and row.get("date") == (req.date + timedelta(days=day - 1)).isoformat()
+        )
+
+    latest = {}
+    for fact in source.get("research_facts", []):
+        if applies(fact) and fact.get("field"):
+            key = stored_fact_key(fact)
+            if (
+                fact.get("evidence_status") == "user_reported"
+                or latest.get(key, {}).get("evidence_status") != "user_reported"
+            ):
+                latest[key] = fact
+
+    facts = []
+    for fact in latest.values():
+        if fact.get("status") != "found":
+            continue
+        if fact.get("evidence_status") == "user_reported":
+            facts.append(fact)
+        elif fact.get("evidence_status") == "web_reported":
+            verified = carry_research_fact(fact)
+            if usable_research_fact(verified):
+                facts.append(verified)
+    return {
+        "research_facts": facts,
+        "unconfirmed_openings": [
+            (row["place_id"], row["day"])
+            for row in source.get("opening_checks", [])
+            if row.get("status") == "awaiting_user_confirmation" and applies(row)
+        ],
+    }
 
 
 def user_fact_entries(item: UserFact, req: Requirements) -> list[dict]:

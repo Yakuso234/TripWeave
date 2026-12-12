@@ -14,7 +14,7 @@ from .maps import MapError, PlaceUnresolved, RouteUnavailable, cached_route, tra
 
 MAX_BATCH_QUERIES = 24
 QUERY_FIELDS = {
-    "route": {"kind", "origin_id", "destination_id", "transport", "reason"},
+    "route": {"kind", "origin_id", "destination_id", "transport", "reason", "purpose"},
     "nearby_restaurants": {"kind", "place_id", "reason", "purpose", "meal_day", "meal_period"},
     "place_search": {"kind", "query", "reason"},
 }
@@ -142,6 +142,8 @@ class QueryExecutor:
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
             return "query_reason_missing", "查询必须说明具体必要性，且不超过500字。"
         if kind == "route":
+            if query.get("purpose") not in (None, "route_comparison"):
+                return "invalid_query_purpose", "不支持该路线查询用途。"
             if not transport_allowed(self.req.transport, query.get("transport")):
                 return "transport_mismatch", "路线交通方式必须遵守本次用户设置，不能静默更换。"
             if not self._known(query.get("origin_id")) or not self._known(

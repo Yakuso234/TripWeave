@@ -309,3 +309,92 @@ async def test_low_buffer_never_starts_extra_planner_repair():
 
 def test_suggested_buffer_has_no_business_upper_cap():
     assert timing(buffer_minutes=300).buffer_minutes == 300
+
+
+@pytest.mark.parametrize(
+    "case", ["unknown", "locked", "activity", "rest", "note", "departure", "buffer"]
+)
+def test_arrival_correction_preserves_constraints_and_unknown_routes(case):
+    from tripweave.route_evidence import reconcile_estimated_arrivals
+
+    changes = {"arrival_time": "18:00"}
+    if case == "locked":
+        changes["arrival_locked"] = True
+    if case == "rest":
+        changes["rest_after"] = [{"start_time": "18:10", "end_time": "18:18"}]
+    if case == "departure":
+        changes.update(departure_time="15:10", arrival_time="15:20", rest_before=[])
+    if case == "buffer":
+        # The corrected 18:16 arrival leaves 14 free minutes until 18:30.
+        changes["buffer_minutes"] = 15
+    original = plan(timing(**changes), next_start="18:10" if case == "activity" else "18:30")
+    cache = {} if case == "unknown" else {("p", "q", "mixed"): {"duration_minutes": 36}}
+    request = req(notes="最迟18：10到餐厅。" if case == "note" else "")
+    actual, changes = reconcile_estimated_arrivals(request, original, "o", cache, [])
+    assert actual is original and changes == []
+
+
+@pytest.mark.parametrize("saved", [False, True])
+async def test_only_new_drafts_use_free_time_to_correct_a_map_arrival(saved):
+    import json
+
+    import httpx2
+    from draft_helpers import phase_packet, reply
+    from test_evidence_first_workflow import skeleton_for
+    from test_planning_workflow import itinerary, map_response, requirements
+    from test_real_planner import configured
+
+    from tripweave.real_planner import run_plan
+
+    original = itinerary()
+    original["stops"][0]["transfer"] = {
+        "departure_time": "09:52",
+        "arrival_time": "09:54",
+        "rest_before": [],
+        "rest_after": [{"start_time": "09:57", "end_time": "10:00"}],
+        "buffer_minutes": 0,
+    }
+    feedback = []
+
+    def provider(request):
+        if request.url.host != "api.deepseek.com":
+            return map_response(request)
+        body = json.loads(request.content)
+        tool = body["tools"][0]["function"]["name"]
+        if tool == "plan_skeleton":
+            return reply(tool, skeleton_for(original))
+        if tool == "review_report":
+            return reply(tool, {"summary": "已核对", "suggestions": []})
+        prompt = json.loads(body["messages"][-1]["content"])
+        feedback.append([i["code"] for i in prompt["validation_issues"]])
+        proposal = deepcopy(original)
+        if "transfer_duration" in feedback[-1]:
+            proposal["stops"][0]["transfer"]["arrival_time"] = "09:57"
+        return reply(tool, phase_packet(prompt, proposal, queries=[]))
+
+    result = await run_plan(
+        requirements(),
+        "deepseek",
+        configured().model_copy(update={"evidence_first": True}),
+        previous_plan={"itinerary": original, "places": [], "revision_request": "请检查站点备注。"}
+        if saved
+        else None,
+        transport=httpx2.MockTransport(provider),
+    )
+    assert result["outcome"] == "ready", (result["issues"], result["error"])
+    expected = deepcopy(original)
+    expected["stops"][0]["transfer"]["arrival_time"] = "09:57"
+    assert result["itinerary"] == expected
+    assert original["stops"][0]["transfer"]["arrival_time"] == "09:54"
+    events = [e for e in result["trace"] if e["event"] == "transfer_arrivals_corrected"]
+    if saved:
+        assert events == [] and feedback == [[], ["transfer_duration"]]
+    else:
+        assert feedback == [[]]
+        [event] = events
+        [leg] = event["legs"]
+        assert (leg["previous_arrival"], leg["arrival_time"], leg["travel_minutes"]) == (
+            "09:54",
+            "09:57",
+            5,
+        )

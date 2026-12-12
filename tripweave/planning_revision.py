@@ -158,8 +158,18 @@ class RevisionEvidence:
                 if isinstance(row, dict)
                 else {}
             )
+            if section == "planning_facts" and isinstance(row, dict):
+                preview.update(
+                    {
+                        key: row[key]
+                        for key in ("windows", "closed", "last_admission", "reservation_required")
+                        if row.get(key) is not None
+                    }
+                )
             if isinstance(row, dict) and isinstance(query := row.get("query"), dict):
                 preview["query"] = {key: value for key, value in query.items() if key != "reason"}
+                if query.get("purpose") == "route_comparison":
+                    preview["query"]["reason"] = query["reason"]
                 if isinstance(row.get("data"), list):
                     preview["result_ids"] = [
                         item["id"]

@@ -158,6 +158,11 @@ class TransferTiming(BaseModel):
     arrival_time: Clock = Field(
         description="实际拟定到达本站地点的时间，须不早于出发加地图耗时；不等于本站活动开始"
     )
+    arrival_locked: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="用户指定抵达时刻或到达截止时为true，抵达冲突须交规划处理",
+    )
     rest_before: list[RestPeriod] = Field(
         default_factory=list, max_length=8, description="出发前在上一站地点的休息，必须结束于出发前"
     )

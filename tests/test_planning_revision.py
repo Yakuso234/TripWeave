@@ -11,11 +11,45 @@ from test_evidence_first_workflow import skeleton_for
 from test_planning_workflow import itinerary, map_response, requirements, tool_names
 from test_real_planner import configured
 
+from tripweave.domain import Itinerary
+from tripweave.planning_continuation import saved_edit_evidence
+from tripweave.planning_contracts import validate_research_facts
 from tripweave.real_planner import run_plan
 
 
 def replacement(draft, day):
     return {"day": day, "stops": [stop for stop in draft["stops"] if stop["day"] == day]}
+
+
+def test_edit_carries_applicable_cutoff_and_pending_opening():
+    req = requirements()
+    cutoff = {
+        "place_id": "p0",
+        "day": 1,
+        "date": req.date.isoformat(),
+        "field": "last_admission",
+        "last_admission": "16:00",
+        "status": "found",
+        "evidence_status": "web_reported",
+        "citations": [{"source_id": 1, "paragraph_ids": [1]}],
+    }
+    pending = {**cutoff, "status": "awaiting_user_confirmation"}
+    source = {
+        "research_facts": [
+            cutoff,
+            {**cutoff, "place_id": "branch"},
+            {**cutoff, "date": "2000-01-01"},
+        ],
+        "opening_checks": [pending, {**pending, "place_id": "branch"}],
+    }
+    inherited = saved_edit_evidence(req, source, {"p0"})
+    assert inherited == {"research_facts": [cutoff], "unconfirmed_openings": [("p0", 1)]}
+    late = itinerary()
+    late["stops"][0].update(start_time="16:20", end_time="17:00")
+    issues = validate_research_facts(Itinerary.model_validate(late), inherited["research_facts"])
+    assert [issue["code"] for issue in issues] == ["reported_last_admission"]
+    source["research_facts"].append({**cutoff, "status": "unknown", "evidence_status": "unknown"})
+    assert saved_edit_evidence(req, source, {"p0"})["research_facts"] == []
 
 
 @pytest.mark.parametrize("scenario", ["direct", "parallel", "conflict", "outside_scope"])
@@ -115,6 +149,14 @@ async def test_five_day_user_edit_starts_with_patch_and_preserves_untouched_days
         assert prompt["revision_days"] == []
         if reply_from_tool is None:
             phases.append("first_patch")
+            assert any(
+                row["id"].startswith("planning_facts:")
+                and row["preview"].get("last_admission") == "16:00"
+                for row in prompt["evidence_catalog"]
+            )
+            assert any(
+                row["id"].startswith("opening_checks:") for row in prompt["evidence_catalog"]
+            )
             routes = [
                 row["preview"]
                 for row in prompt["evidence_catalog"]
@@ -186,6 +228,19 @@ async def test_five_day_user_edit_starts_with_patch_and_preserves_untouched_days
         "requirements": req.model_dump(mode="json"),
         "places": [],
         "revision_request": notes,
+        "research_facts": [
+            {
+                "place_id": "p1",
+                "day": 2,
+                "field": "last_admission",
+                "last_admission": "16:00",
+                "evidence_status": "web_reported",
+                "status": "found",
+                "value": "最晚入场 16:00",
+                "date": "2026-11-22",
+            }
+        ],
+        "unconfirmed_openings": [("p3", 4)],
         "route_table": [
             {
                 "origin_id": "h",
@@ -238,7 +293,8 @@ async def test_user_edit_can_query_new_route_before_changing_stops(available):
         "origin_id": "o",
         "destination_id": "p1",
         "transport": "walking",
-        "reason": "换站前核实新接驳",
+        "purpose": "route_comparison",
+        "reason": "第1天换到p1，比较出发点至首站的步行",
     }
     order = []
 
@@ -269,6 +325,8 @@ async def test_user_edit_can_query_new_route_before_changing_stops(available):
             if item["id"].startswith("evidence_results:")
         )
         assert evidence["query"]["destination_id"] == "p1"
+        assert evidence["query"]["purpose"] == "route_comparison"
+        assert evidence["query"]["reason"] == query["reason"]
         if available:
             assert evidence["duration_minutes"] == 5
         else:

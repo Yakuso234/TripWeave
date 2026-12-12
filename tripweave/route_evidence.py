@@ -1,8 +1,9 @@
 """Project the cached routes used by a draft, without making map requests."""
 
+import re
 from math import isfinite
 
-from .domain import Itinerary, Requirements, RestPeriod, Stop, minutes
+from .domain import Itinerary, Requirements, RestPeriod, Stop, clock, minutes
 from .draft_contracts import SkeletonProposal
 from .maps import cached_route, distance
 
@@ -53,6 +54,63 @@ def remaining_buffer(
     if after is None or rest_minutes(timing.rest_before, previous_end or 0, departure) is None:
         return None, None
     return start - departure - travel_minutes - after, "scheduled"
+
+
+def reconcile_estimated_arrivals(
+    req: Requirements, draft: Itinerary, origin_id: str, cache: dict, assumptions: list[str]
+) -> tuple[Itinerary, list[dict]]:
+    """Correct an optimistic arrival only within the available, unassigned time."""
+    remarks = "\n".join(
+        [
+            req.notes,
+            req.custom_pace,
+            req.custom_transport,
+            req.interests,
+            req.custom_interests,
+            req.custom_hotel,
+            draft.summary,
+            *assumptions,
+            *(s.title + " " + s.reason for s in draft.stops),
+        ]
+    )
+    stated_times = {
+        int(hour) * 60 + int(minute)
+        for hour, minute in re.findall(r"(?<!\d)([01]?\d|2[0-3])[:：]([0-5]\d)(?!\d)", remarks)
+    }
+    candidate = draft.model_copy(deep=True)
+    corrections = []
+    for day, number, origin, previous, stop in planned_legs(req, candidate, origin_id):
+        timing = stop.transfer
+        if timing is None or timing.arrival_locked or origin == stop.place_id:
+            continue
+        route = cached_route(cache, origin, stop.place_id, req.transport)
+        if route is None:
+            continue
+        duration = route["duration_minutes"]
+        arrival = minutes(timing.arrival_time)
+        earliest = minutes(timing.departure_time) + duration
+        if not arrival < earliest <= minutes(stop.start_time):
+            continue
+        if any(arrival <= stated < earliest for stated in stated_times):
+            continue
+        adjusted = timing.model_copy(update={"arrival_time": clock(earliest)})
+        corrected_stop = stop.model_copy(update={"transfer": adjusted})
+        available, _ = remaining_buffer(req, previous, corrected_stop, duration)
+        if available is None or available < timing.buffer_minutes:
+            continue
+        stop.transfer = adjusted
+        corrections.append(
+            {
+                "day": day,
+                "stop_number": number,
+                "origin_id": origin,
+                "destination_id": stop.place_id,
+                "previous_arrival": timing.arrival_time,
+                "arrival_time": adjusted.arrival_time,
+                "travel_minutes": duration,
+            }
+        )
+    return (candidate if corrections else draft), corrections
 
 
 def route_table(

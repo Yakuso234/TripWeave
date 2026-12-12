@@ -28,6 +28,9 @@ class RouteQuery(Contract):
     destination_id: PlaceId
     transport: Literal["walking", "mixed"]
     reason: Reason
+    purpose: Literal["route_comparison"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class RestaurantQuery(Contract):
